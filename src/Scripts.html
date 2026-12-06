@@ -1,0 +1,2754 @@
+<script>
+  var STORAGE_KEY_TOKEN = 'erp_session_token';
+  var MAX_IMAGE_BATCH = 8;
+
+  var state = {
+    token: '',
+    authMode: 'PIN',
+    user: null,
+    activeTab: 'dashboard',
+    dashboardPeriod: 'month',
+    dashboard: {
+      doanhThu: 0,
+      soDon: 0,
+      loiNhuan: null,
+      bienLoiNhuan: null,
+      lowStockProducts: [],
+      topProducts: []
+    },
+    products: [],
+    suppliers: [],
+    lots: [],
+    orders: [],
+    customers: [],
+    users: [],
+    lastArchiveResult: null,
+    sessionEpoch: 0,
+    bootstrapFetchSeq: 0,
+    customerFetchSeq: 0,
+    dashboardFetchSeq: 0,
+    galleryFetchSeq: 0,
+    usersFetchSeq: 0,
+    galleryMaSp: '',
+    galleryImages: [],
+    imageCache: new Map(),
+    imageLoadingIds: new Set(),
+    filters: {
+      productQuery: '',
+      productCategory: 'ALL',
+      productStatus: 'ALL',
+      productLowStockOnly: false,
+      lotMaSp: 'ALL',
+      lotSubTab: 'import',
+      orderQuery: '',
+      orderStatus: 'ALL',
+      customerQuery: '',
+      customerGroup: 'ALL'
+    },
+    locks: {
+      login: false,
+      saveProduct: false,
+      uploadImage: false,
+      saveSupplier: false,
+      createLot: false,
+      createOrder: false,
+      cancelOrder: false,
+      saveCustomer: false,
+      manageUsers: false,
+      archiveYear: false
+    }
+  };
+
+  /* =========================================================
+     Pure Helper Functions (Testable in Node vm & Browser)
+     ========================================================= */
+
+  function escapeHtml(str) {
+    if (str === null || str === undefined) {
+      return '';
+    }
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sanitizeHttpUrl(url) {
+    if (url === null || url === undefined) {
+      return '';
+    }
+    var trimmed = String(url).trim();
+    if (!trimmed) {
+      return '';
+    }
+    if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+      return '';
+    }
+    if (typeof URL === 'function') {
+      try {
+        var parsed = new URL(trimmed);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          return parsed.href;
+        }
+        return '';
+      } catch (_e) {
+        return '';
+      }
+    }
+    if (/^https?:\/\/\S+$/i.test(trimmed)) {
+      return trimmed;
+    }
+    return '';
+  }
+
+  function normalizePhone(phone) {
+    if (phone === null || phone === undefined) {
+      return '';
+    }
+    var cleaned = String(phone).trim().replace(/[\s.\-()]/g, '');
+    if (!cleaned) {
+      return '';
+    }
+    if (cleaned.indexOf('+84') === 0) {
+      cleaned = '0' + cleaned.slice(3);
+    } else if (cleaned.indexOf('84') === 0 && cleaned.length >= 10) {
+      cleaned = '0' + cleaned.slice(2);
+    }
+    return cleaned;
+  }
+
+  function normalizePhoneVN(phone) {
+    return normalizePhone(phone);
+  }
+
+  function computeResizeDimensions(width, height, maxWidth) {
+    var limit = maxWidth === undefined ? 1000 : Number(maxWidth);
+    var w = Number(width);
+    var h = Number(height);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || !Number.isFinite(limit) || w <= 0 || h <= 0 || limit <= 0) {
+      throw new Error('Kích thước ảnh không hợp lệ.');
+    }
+    if (w <= limit) {
+      return {
+        width: Math.round(w),
+        height: Math.round(h),
+        resized: false
+      };
+    }
+    var scale = limit / w;
+    return {
+      width: Math.round(limit),
+      height: Math.max(1, Math.round(h * scale)),
+      resized: true
+    };
+  }
+
+  function encodeCanvasWithFallback(canvas, quality) {
+    if (!canvas || typeof canvas.toDataURL !== 'function') {
+      throw new Error('Đối tượng canvas không hợp lệ.');
+    }
+    var q = quality === undefined ? 0.82 : Number(quality);
+    if (!Number.isFinite(q) || q <= 0 || q > 1) {
+      q = 0.82;
+    }
+    var dataUrl = canvas.toDataURL('image/webp', q);
+    if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/webp')) {
+      return {
+        dataUrl: dataUrl,
+        mimeType: 'image/webp',
+        base64Data: dataUrl.slice(dataUrl.indexOf(',') + 1),
+        usedFallback: false
+      };
+    }
+    dataUrl = canvas.toDataURL('image/jpeg', q);
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/jpeg')) {
+      throw new Error('Không thể nén ảnh sang WebP hoặc JPEG.');
+    }
+    return {
+      dataUrl: dataUrl,
+      mimeType: 'image/jpeg',
+      base64Data: dataUrl.slice(dataUrl.indexOf(',') + 1),
+      usedFallback: true
+    };
+  }
+
+  function isHeicFile(file) {
+    if (!file) {
+      return false;
+    }
+    var hasHeicType = Boolean(file.type && /heic|heif/i.test(String(file.type)));
+    var hasHeicName = Boolean(file.name && /\.(heic|heif)$/i.test(String(file.name)));
+    return hasHeicType || hasHeicName;
+  }
+
+  function decodeViaImageElement(file, ImageCtor, urlApi) {
+    return new Promise(function (resolve, reject) {
+      if (!ImageCtor || !urlApi || typeof urlApi.createObjectURL !== 'function') {
+        reject(new Error('Trình duyệt không hỗ trợ giải mã ảnh.'));
+        return;
+      }
+      var objectUrl = '';
+      try {
+        objectUrl = urlApi.createObjectURL(file);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      var img = new ImageCtor();
+      img.onload = function () {
+        resolve({ image: img, objectUrl: objectUrl });
+      };
+      img.onerror = function () {
+        if (objectUrl && typeof urlApi.revokeObjectURL === 'function') {
+          try {
+            urlApi.revokeObjectURL(objectUrl);
+          } catch (_revokeErr) {}
+        }
+        reject(new Error('Không thể tải ảnh vào bộ nhớ.'));
+      };
+      try {
+        img.src = objectUrl;
+      } catch (srcErr) {
+        if (objectUrl && typeof urlApi.revokeObjectURL === 'function') {
+          try {
+            urlApi.revokeObjectURL(objectUrl);
+          } catch (_revokeSrcErr) {}
+        }
+        reject(srcErr);
+      }
+    });
+  }
+
+  async function compressImageFile(file, options) {
+    var opts = options || {};
+    var maxWidth = opts.maxWidth !== undefined ? Number(opts.maxWidth) : 1000;
+    var quality = opts.quality !== undefined ? Number(opts.quality) : 0.82;
+
+    if (!file) {
+      throw new Error('Vui lòng chọn tệp hình ảnh.');
+    }
+    var fileType = file.type ? String(file.type) : '';
+    if (fileType && fileType.indexOf('image/') !== 0 && !isHeicFile(file)) {
+      throw new Error('Tệp đã chọn không phải là hình ảnh hợp lệ.');
+    }
+
+    var createImageBitmapFn = opts.createImageBitmap !== undefined
+      ? opts.createImageBitmap
+      : (typeof createImageBitmap === 'function' ? createImageBitmap : null);
+    var ImageCtor = opts.Image !== undefined
+      ? opts.Image
+      : (typeof Image === 'function' ? Image : null);
+    var urlApi = opts.URL !== undefined
+      ? opts.URL
+      : (typeof URL !== 'undefined' ? URL : null);
+    var createCanvasFn = opts.createCanvas || function () {
+      if (typeof document === 'undefined') {
+        throw new Error('Không tìm thấy môi trường DOM để tạo canvas.');
+      }
+      return document.createElement('canvas');
+    };
+
+    var bitmap = null;
+    var objectUrl = '';
+    var canvas = null;
+    var source = null;
+    var srcWidth = 0;
+    var srcHeight = 0;
+
+    try {
+      if (typeof createImageBitmapFn === 'function') {
+        try {
+          bitmap = await createImageBitmapFn(file);
+          if (bitmap && Number(bitmap.width) > 0 && Number(bitmap.height) > 0) {
+            source = bitmap;
+            srcWidth = Number(bitmap.width);
+            srcHeight = Number(bitmap.height);
+          } else if (bitmap && typeof bitmap.close === 'function') {
+            try {
+              bitmap.close();
+            } catch (_badCloseErr) {}
+            bitmap = null;
+          }
+        } catch (_bitmapErr) {
+          bitmap = null;
+          source = null;
+        }
+      }
+
+      if (!source) {
+        try {
+          var decoded = await decodeViaImageElement(file, ImageCtor, urlApi);
+          objectUrl = decoded.objectUrl;
+          source = decoded.image;
+          srcWidth = Number(source.naturalWidth || source.width);
+          srcHeight = Number(source.naturalHeight || source.height);
+        } catch (_imgErr) {
+          if (isHeicFile(file)) {
+            throw new Error('Trình duyệt chưa hỗ trợ giải mã trực tiếp ảnh HEIC/HEIF. Trên iPhone hãy chọn ảnh từ Thư viện (Safari tự chuyển JPEG) hoặc bật Cài đặt > Camera > Định dạng > Tương thích nhất.');
+          }
+          throw new Error('Không thể giải mã tệp ảnh. Vui lòng chọn ảnh JPEG, PNG hoặc WebP khác.');
+        }
+      }
+
+      var dims = computeResizeDimensions(srcWidth, srcHeight, maxWidth);
+      if (bitmap && dims.resized && typeof createImageBitmapFn === 'function') {
+        try {
+          var resizedBitmap = await createImageBitmapFn(bitmap, { resizeWidth: dims.width, resizeQuality: 'medium' });
+          if (resizedBitmap && Number(resizedBitmap.width) > 0 && Number(resizedBitmap.height) > 0) {
+            if (typeof bitmap.close === 'function') {
+              try {
+                bitmap.close();
+              } catch (_origCloseErr) {}
+            }
+            bitmap = resizedBitmap;
+            source = resizedBitmap;
+          } else if (resizedBitmap && typeof resizedBitmap.close === 'function') {
+            try {
+              resizedBitmap.close();
+            } catch (_badResizedErr) {}
+          }
+        } catch (_resizeOptErr) {}
+      }
+      canvas = createCanvasFn();
+      canvas.width = dims.width;
+      canvas.height = dims.height;
+
+      var ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) {
+        throw new Error('Không thể khởi tạo ngữ cảnh đồ họa 2D.');
+      }
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, dims.width, dims.height);
+      ctx.drawImage(source, 0, 0, dims.width, dims.height);
+
+      var encoded = encodeCanvasWithFallback(canvas, quality);
+      return {
+        dataUrl: encoded.dataUrl,
+        mimeType: encoded.mimeType,
+        base64Data: encoded.base64Data,
+        usedFallback: encoded.usedFallback,
+        width: dims.width,
+        height: dims.height,
+        sizeBytes: Math.round((encoded.base64Data.length * 3) / 4)
+      };
+    } finally {
+      if (bitmap && typeof bitmap.close === 'function') {
+        try {
+          bitmap.close();
+        } catch (_closeErr) {}
+      }
+      if (objectUrl && urlApi && typeof urlApi.revokeObjectURL === 'function') {
+        try {
+          urlApi.revokeObjectURL(objectUrl);
+        } catch (_revokeErr) {}
+      }
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    }
+  }
+
+  function calculateOrderEstimate(params, adminFlag) {
+    var p = params || {};
+    var isAdminFlag = typeof adminFlag === 'boolean' ? adminFlag : Boolean(p.isAdmin);
+    var qty = Number(p.soLuong);
+    var price = Number(p.giaBanThucTe);
+    var discount = p.giamGiaPhiSan === undefined || p.giamGiaPhiSan === '' ? 0 : Number(p.giamGiaPhiSan);
+    var cost = p.giaVonBinhQuan === undefined || p.giaVonBinhQuan === '' ? 0 : Number(p.giaVonBinhQuan);
+
+    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price < 0 || !Number.isFinite(discount) || discount < 0) {
+      return {
+        valid: false,
+        tongTienHang: 0,
+        tongGiamGia: 0,
+        donGiaSauGiam: 0,
+        doanhThuThuan: 0,
+        thanhTien: 0,
+        giaVonUocTinh: null,
+        giaVonThamKhao: null,
+        loiNhuan: null,
+        bienLoiNhuan: null,
+        bienLoiNhuanPct: null,
+        isNonPositiveRevenue: false,
+        isZeroOrNegativeRevenue: false
+      };
+    }
+
+    var netUnit = price - discount;
+    var tongTienHang = Math.round(price * qty);
+    var tongGiamGia = Math.round(discount * qty);
+    var doanhThuThuan = Math.round(netUnit * qty);
+    var nonPositive = doanhThuThuan <= 0;
+
+    if (!isAdminFlag) {
+      return {
+        valid: true,
+        tongTienHang: tongTienHang,
+        tongGiamGia: tongGiamGia,
+        donGiaSauGiam: Math.round(netUnit),
+        doanhThuThuan: doanhThuThuan,
+        thanhTien: doanhThuThuan,
+        giaVonUocTinh: null,
+        giaVonThamKhao: null,
+        loiNhuan: null,
+        bienLoiNhuan: null,
+        bienLoiNhuanPct: null,
+        isNonPositiveRevenue: nonPositive,
+        isZeroOrNegativeRevenue: nonPositive
+      };
+    }
+
+    var safeCost = Number.isFinite(cost) && cost >= 0 ? cost : 0;
+    var giaVonUocTinh = Math.round(safeCost * qty);
+    var loiNhuan = Math.round((netUnit - safeCost) * qty);
+    var bienLoiNhuan = doanhThuThuan <= 0 ? 0 : Math.round((loiNhuan / doanhThuThuan) * 10000) / 100;
+
+    return {
+      valid: true,
+      tongTienHang: tongTienHang,
+      tongGiamGia: tongGiamGia,
+      donGiaSauGiam: Math.round(netUnit),
+      doanhThuThuan: doanhThuThuan,
+      thanhTien: doanhThuThuan,
+      giaVonUocTinh: giaVonUocTinh,
+      giaVonThamKhao: Math.round(safeCost),
+      loiNhuan: loiNhuan,
+      bienLoiNhuan: bienLoiNhuan,
+      bienLoiNhuanPct: bienLoiNhuan,
+      isNonPositiveRevenue: nonPositive,
+      isZeroOrNegativeRevenue: nonPositive
+    };
+  }
+
+  function computePurchaseLotCost(soLuongNhap, giaNhapDonVi, phiShipThue) {
+    var qty = Number(soLuongNhap);
+    var unitPrice = Number(giaNhapDonVi) || 0;
+    var ship = Number(phiShipThue) || 0;
+    if (!Number.isFinite(qty) || qty <= 0 || unitPrice < 0 || ship < 0) {
+      return 0;
+    }
+    return Math.round((unitPrice * qty + ship) / qty);
+  }
+
+  function shouldHideNavForKeyboard(info) {
+    var cfg = info || {};
+    var vh = Number(cfg.viewportHeight) || 0;
+    var bh = Number(cfg.baselineHeight) || 0;
+    if (bh > 0 && vh > 0 && vh < bh * 0.75) {
+      return true;
+    }
+    var tag = cfg.activeTagName ? String(cfg.activeTagName).toUpperCase() : '';
+    if (tag === 'SELECT' || tag === 'TEXTAREA') {
+      return true;
+    }
+    if (tag === 'INPUT') {
+      var inputType = cfg.activeInputType ? String(cfg.activeInputType).toLowerCase() : 'text';
+      var nonTextTypes = ['checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'range', 'color'];
+      return nonTextTypes.indexOf(inputType) === -1;
+    }
+    return false;
+  }
+
+  function formatVnd(amount) {
+    var n = Number(amount);
+    if (!Number.isFinite(n)) {
+      return '0 đ';
+    }
+    return Math.round(n).toLocaleString('vi-VN') + ' đ';
+  }
+
+  var MiniErpHelpers = {
+    escapeHtml: escapeHtml,
+    sanitizeHttpUrl: sanitizeHttpUrl,
+    normalizePhone: normalizePhone,
+    normalizePhoneVN: normalizePhoneVN,
+    computeResizeDimensions: computeResizeDimensions,
+    encodeCanvasWithFallback: encodeCanvasWithFallback,
+    isHeicFile: isHeicFile,
+    compressImageFile: compressImageFile,
+    calculateOrderEstimate: calculateOrderEstimate,
+    computePurchaseLotCost: computePurchaseLotCost,
+    shouldHideNavForKeyboard: shouldHideNavForKeyboard,
+    formatVnd: formatVnd
+  };
+
+  if (typeof window !== 'undefined') {
+    window.MiniErpHelpers = MiniErpHelpers;
+  }
+
+  /* =========================================================
+     Role Checks & Defensive Response Normalizers
+     ========================================================= */
+
+  function isAdmin() {
+    return Boolean(state.user && state.user.vaiTro === 'Admin');
+  }
+
+  function pickFirst(obj, keys, fallback) {
+    if (!obj || typeof obj !== 'object') {
+      return fallback;
+    }
+    for (var i = 0; i < keys.length; i++) {
+      if (obj[keys[i]] !== undefined && obj[keys[i]] !== null) {
+        return obj[keys[i]];
+      }
+    }
+    return fallback;
+  }
+
+  function normalizeUser(u) {
+    if (!u || typeof u !== 'object') {
+      return null;
+    }
+    var vaiTro = String(pickFirst(u, ['vaiTro', 'VaiTro'], 'NhanVien'));
+    return {
+      email: String(pickFirst(u, ['email', 'Email'], '')),
+      hoTen: String(pickFirst(u, ['hoTen', 'HoTen'], '')),
+      vaiTro: vaiTro === 'Admin' ? 'Admin' : 'NhanVien',
+      trangThai: String(pickFirst(u, ['trangThai', 'TrangThai'], 'Active'))
+    };
+  }
+
+  function normalizeProduct(r) {
+    var rawCost = pickFirst(r, ['GiaVonBinhQuan', 'giaVonBinhQuan'], undefined);
+    return {
+      MaSP: String(pickFirst(r, ['MaSP', 'maSP', 'maSp'], '')),
+      TenSP: String(pickFirst(r, ['TenSP', 'tenSP', 'tenSp'], '')),
+      DanhMuc: String(pickFirst(r, ['DanhMuc', 'danhMuc'], '')),
+      MauSize: String(pickFirst(r, ['MauSize', 'mauSize'], '')),
+      GiaBanNiemYet: Number(pickFirst(r, ['GiaBanNiemYet', 'giaBanNiemYet'], 0)) || 0,
+      GiaVonBinhQuan: isAdmin() && rawCost !== undefined ? Number(rawCost) || 0 : undefined,
+      TonKho: Number(pickFirst(r, ['TonKho', 'tonKho'], 0)) || 0,
+      TonToiThieu: Number(pickFirst(r, ['TonToiThieu', 'tonToiThieu'], 0)) || 0,
+      AnhDaiDien_ID: String(pickFirst(r, ['AnhDaiDien_ID', 'anhDaiDienId', 'AnhDaiDienId'], '')),
+      TrangThai: String(pickFirst(r, ['TrangThai', 'trangThai'], 'DangBan')),
+      CapNhat: String(pickFirst(r, ['CapNhat', 'capNhat'], ''))
+    };
+  }
+
+  function normalizeImageMeta(r) {
+    return {
+      ID_Anh: String(pickFirst(r, ['ID_Anh', 'idAnh'], '')),
+      MaSP: String(pickFirst(r, ['MaSP', 'maSP', 'maSp'], '')),
+      LoaiAnh: String(pickFirst(r, ['LoaiAnh', 'loaiAnh'], 'AnhMau')),
+      FileID: String(pickFirst(r, ['FileID', 'fileId', 'FileId'], '')),
+      ThuTu: Number(pickFirst(r, ['ThuTu', 'thuTu'], 1)) || 1,
+      NgayThem: String(pickFirst(r, ['NgayThem', 'ngayThem'], ''))
+    };
+  }
+
+  function normalizeSupplier(r) {
+    return {
+      ID_Nguon: String(pickFirst(r, ['ID_Nguon', 'idNguon'], '')),
+      MaSP: String(pickFirst(r, ['MaSP', 'maSP', 'maSp'], '')),
+      TenShop_Xuong: String(pickFirst(r, ['TenShop_Xuong', 'tenShopXuong', 'tenShop_Xuong'], '')),
+      LinkMua: String(pickFirst(r, ['LinkMua', 'linkMua'], '')),
+      GiaThamKhao: Number(pickFirst(r, ['GiaThamKhao', 'giaThamKhao'], 0)) || 0,
+      GhiChu: String(pickFirst(r, ['GhiChu', 'ghiChu'], ''))
+    };
+  }
+
+  function normalizeLot(r) {
+    var rawUnit = pickFirst(r, ['GiaNhapDonVi', 'giaNhapDonVi'], undefined);
+    var rawShip = pickFirst(r, ['PhiShip_Thue', 'phiShipThue', 'phiShip_Thue'], undefined);
+    var rawCost = pickFirst(r, ['GiaVonThucTe', 'giaVonThucTe'], undefined);
+    return {
+      MaLo: String(pickFirst(r, ['MaLo', 'maLo'], '')),
+      NgayNhap: String(pickFirst(r, ['NgayNhap', 'ngayNhap'], '')),
+      MaSP: String(pickFirst(r, ['MaSP', 'maSP', 'maSp'], '')),
+      ID_Nguon: String(pickFirst(r, ['ID_Nguon', 'idNguon'], '')),
+      SoLuongNhap: Number(pickFirst(r, ['SoLuongNhap', 'soLuongNhap'], 0)) || 0,
+      GiaNhapDonVi: isAdmin() && rawUnit !== undefined ? Number(rawUnit) || 0 : undefined,
+      PhiShip_Thue: isAdmin() && rawShip !== undefined ? Number(rawShip) || 0 : undefined,
+      GiaVonThucTe: isAdmin() && rawCost !== undefined ? Number(rawCost) || 0 : undefined,
+      TonConLai: Number(pickFirst(r, ['TonConLai', 'tonConLai'], 0)) || 0,
+      GhiChu: String(pickFirst(r, ['GhiChu', 'ghiChu'], ''))
+    };
+  }
+
+  function normalizeOrder(r) {
+    var qty = Number(pickFirst(r, ['SoLuong', 'soLuong'], 0)) || 0;
+    var price = Number(pickFirst(r, ['GiaBanThucTe', 'giaBanThucTe'], 0)) || 0;
+    var discount = Number(pickFirst(r, ['GiamGia_PhiSan', 'giamGiaPhiSan', 'giamGia_PhiSan'], 0)) || 0;
+    var rawCogs = pickFirst(r, ['GiaVonApDung', 'giaVonApDung'], undefined);
+    var rawProfit = pickFirst(r, ['LoiNhuan', 'loiNhuan'], undefined);
+    var rawMargin = pickFirst(r, ['BienLoiNhuan_%', 'bienLoiNhuan', 'bienLoiNhuanPct'], undefined);
+    return {
+      MaDon: String(pickFirst(r, ['MaDon', 'maDon'], '')),
+      NgayBan: String(pickFirst(r, ['NgayBan', 'ngayBan'], '')),
+      MaKH: String(pickFirst(r, ['MaKH', 'maKH', 'maKh'], '')),
+      TenKH: String(pickFirst(r, ['TenKH', 'tenKH', 'tenKh'], '')),
+      MaSP: String(pickFirst(r, ['MaSP', 'maSP', 'maSp'], '')),
+      SoLuong: qty,
+      GiaBanThucTe: price,
+      GiamGia_PhiSan: discount,
+      ThanhTien: Math.round((price - discount) * qty),
+      GiaVonApDung: isAdmin() && rawCogs !== undefined ? Number(rawCogs) || 0 : undefined,
+      LoiNhuan: isAdmin() && rawProfit !== undefined ? Number(rawProfit) || 0 : undefined,
+      BienLoiNhuan: isAdmin() && rawMargin !== undefined ? Number(rawMargin) || 0 : undefined,
+      NguoiTao: String(pickFirst(r, ['NguoiTao', 'nguoiTao'], '')),
+      TrangThaiDon: String(pickFirst(r, ['TrangThaiDon', 'trangThaiDon'], 'HoanThanh')),
+      GhiChu: String(pickFirst(r, ['GhiChu', 'ghiChu'], ''))
+    };
+  }
+
+  function normalizeCustomer(r) {
+    var rawSoDon = pickFirst(r, ['soDon', 'SoDon'], undefined);
+    var rawTongChiTieu = pickFirst(r, ['tongChiTieu', 'TongChiTieu'], undefined);
+    return {
+      MaKH: String(pickFirst(r, ['MaKH', 'maKH', 'maKh'], '')),
+      TenKH: String(pickFirst(r, ['TenKH', 'tenKH', 'tenKh'], '')),
+      SoDienThoai: normalizePhone(pickFirst(r, ['SoDienThoai', 'soDienThoai'], '')),
+      NhomKH: String(pickFirst(r, ['NhomKH', 'nhomKH', 'nhomKh'], 'Lẻ')),
+      GhiChu: String(pickFirst(r, ['GhiChu', 'ghiChu'], '')),
+      soDon: rawSoDon !== undefined ? (Number(rawSoDon) || 0) : undefined,
+      tongChiTieu: rawTongChiTieu !== undefined ? (Number(rawTongChiTieu) || 0) : undefined
+    };
+  }
+
+  function normalizeDashboard(d) {
+    var src = d || {};
+    var rawProfit = pickFirst(src, ['loiNhuan', 'LoiNhuan', 'tongLoiNhuan'], null);
+    var rawMargin = pickFirst(src, ['bienLoiNhuan', 'BienLoiNhuan', 'bienLoiNhuanTB'], null);
+    return {
+      doanhThu: Number(pickFirst(src, ['doanhThu', 'DoanhThu', 'tongDoanhThu'], 0)) || 0,
+      soDon: Number(pickFirst(src, ['soDon', 'SoDon', 'tongDon'], 0)) || 0,
+      loiNhuan: isAdmin() && rawProfit !== null ? Number(rawProfit) || 0 : null,
+      bienLoiNhuan: isAdmin() && rawMargin !== null ? Number(rawMargin) || 0 : null,
+      lowStockProducts: (src.lowStockProducts || []).map(normalizeProduct),
+      topProducts: Array.isArray(src.topProducts) ? src.topProducts : []
+    };
+  }
+
+  /* =========================================================
+     GAS API Promise Wrapper & Session Helpers
+     ========================================================= */
+
+  function runApi(fnName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('Không tìm thấy môi trường Google Apps Script'));
+        return;
+      }
+      var runner = google.script.run
+        .withSuccessHandler(function (res) {
+          if (res && res.ok === false) {
+            var err = new Error(res.message || 'Yêu cầu thất bại');
+            err.code = res.code || 'API_ERROR';
+            err.response = res;
+            reject(err);
+            return;
+          }
+          resolve(res);
+        })
+        .withFailureHandler(function (err) {
+          reject(err instanceof Error ? err : new Error(String(err && err.message ? err.message : err || 'Lỗi kết nối máy chủ')));
+        });
+      if (typeof runner[fnName] !== 'function') {
+        reject(new Error('Hàm backend không tồn tại: ' + fnName));
+        return;
+      }
+      runner[fnName].apply(runner, args);
+    });
+  }
+
+  function getSavedToken() {
+    try {
+      return typeof localStorage !== 'undefined' ? (localStorage.getItem(STORAGE_KEY_TOKEN) || '') : '';
+    } catch (_e) {
+      return '';
+    }
+  }
+
+  function saveLocalToken(token) {
+    state.token = token || '';
+    try {
+      if (typeof localStorage !== 'undefined') {
+        if (state.token) {
+          localStorage.setItem(STORAGE_KEY_TOKEN, state.token);
+        } else {
+          localStorage.removeItem(STORAGE_KEY_TOKEN);
+        }
+      }
+    } catch (_e) {}
+  }
+
+  function clearClientSession() {
+    saveLocalToken('');
+    state.user = null;
+    state.dashboard = { doanhThu: 0, soDon: 0, loiNhuan: null, bienLoiNhuan: null, lowStockProducts: [], topProducts: [] };
+    state.products = [];
+    state.suppliers = [];
+    state.lots = [];
+    state.orders = [];
+    state.customers = [];
+    state.users = [];
+    state.lastArchiveResult = null;
+    state.sessionEpoch += 1;
+    state.bootstrapFetchSeq += 1;
+    state.customerFetchSeq += 1;
+    state.dashboardFetchSeq += 1;
+    state.galleryFetchSeq += 1;
+    state.usersFetchSeq += 1;
+    state.galleryMaSp = '';
+    state.galleryImages = [];
+    state.imageCache.clear();
+    state.imageLoadingIds.clear();
+    var lockKeys = Object.keys(state.locks);
+    for (var lk = 0; lk < lockKeys.length; lk++) {
+      state.locks[lockKeys[lk]] = false;
+    }
+    if (typeof document !== 'undefined') {
+      closeModal('modal-product');
+      closeModal('modal-gallery');
+      closeModal('modal-customer');
+      closeModal('modal-users');
+      var lockBtnIds = [
+        'btn-login-submit',
+        'btn-save-product',
+        'btn-upload-images',
+        'btn-submit-lot',
+        'btn-save-supplier',
+        'btn-submit-order',
+        'btn-save-customer',
+        'btn-save-user',
+        'btn-archive-year'
+      ];
+      for (var bi = 0; bi < lockBtnIds.length; bi++) {
+        var lockBtn = document.getElementById(lockBtnIds[bi]);
+        if (lockBtn) {
+          lockBtn.disabled = false;
+        }
+      }
+      if (typeof document.querySelectorAll === 'function') {
+        var cancelBtns = document.querySelectorAll('[data-action="cancel-order"]');
+        for (var ci = 0; ci < cancelBtns.length; ci++) {
+          cancelBtns[ci].disabled = false;
+        }
+      }
+      var kpiEl = document.getElementById('dashboard-kpis');
+      var adminEl = document.getElementById('dashboard-admin-actions');
+      var lotFormEl = document.getElementById('lot-form-container');
+      var previewEl = document.getElementById('sales-live-preview');
+      if (kpiEl) kpiEl.innerHTML = '';
+      if (adminEl) adminEl.innerHTML = '';
+      if (lotFormEl) lotFormEl.innerHTML = '';
+      if (previewEl) previewEl.innerHTML = '';
+    }
+  }
+
+  function handleApiError(err, fallbackMsg) {
+    if (err && err.code === 'UNAUTHORIZED') {
+      clearClientSession();
+      showLoginGate('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.');
+      showToast('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại', 'error');
+      return;
+    }
+    showToast((err && err.message) || fallbackMsg || 'Đã xảy ra lỗi.', 'error');
+  }
+
+  /* =========================================================
+     DOM Rendering & SPA Controller (Browser Only)
+     ========================================================= */
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function showToast(message, type) {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    var container = $('toast-container');
+    if (!container) {
+      return;
+    }
+    var el = document.createElement('div');
+    el.className = 'toast toast-' + (type || 'info');
+    el.textContent = String(message || '');
+    container.appendChild(el);
+    setTimeout(function () {
+      if (el.parentNode) {
+        el.parentNode.removeChild(el);
+      }
+    }, 3600);
+  }
+
+  function openModal(modalId) {
+    var el = $(modalId);
+    if (el) {
+      el.classList.remove('hidden');
+    }
+  }
+
+  function closeModal(modalId) {
+    var el = $(modalId);
+    if (el) {
+      el.classList.add('hidden');
+    }
+  }
+
+  function showLoginGate(errorMsg) {
+    $('boot-loading').classList.add('hidden');
+    $('app-shell').classList.add('hidden');
+    $('login-gate').classList.remove('hidden');
+    var errEl = $('login-error');
+    if (errorMsg) {
+      errEl.textContent = errorMsg;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  }
+
+  function showAppShell() {
+    $('boot-loading').classList.add('hidden');
+    $('login-gate').classList.add('hidden');
+    $('app-shell').classList.remove('hidden');
+    updateHeaderUserBadge();
+  }
+
+  function updateHeaderUserBadge() {
+    var u = state.user;
+    $('header-user-name').textContent = u ? (u.hoTen || u.email) : '';
+    var badge = $('header-role-badge');
+    if (isAdmin()) {
+      badge.textContent = 'Admin';
+      badge.className = 'badge badge-admin';
+    } else {
+      badge.textContent = 'NhanVien';
+      badge.className = 'badge badge-staff';
+    }
+  }
+
+  function switchTab(tabName) {
+    state.activeTab = tabName || 'dashboard';
+    var panels = document.querySelectorAll('.tab-panel');
+    for (var i = 0; i < panels.length; i++) {
+      panels[i].classList.toggle('active', panels[i].id === 'tab-' + state.activeTab);
+    }
+    var navBtns = document.querySelectorAll('[data-action="switch-tab"]');
+    for (var j = 0; j < navBtns.length; j++) {
+      navBtns[j].classList.toggle('active', navBtns[j].getAttribute('data-tab') === state.activeTab);
+    }
+    var mainEl = $('app-main');
+    if (mainEl) {
+      mainEl.scrollTop = 0;
+    }
+    if (state.activeTab === 'products') {
+      queueVisibleProductThumbnails();
+    } else if (state.activeTab === 'customers') {
+      refreshCustomersList();
+    }
+  }
+
+  /* ---------- Lazy Base64 Image Batch Loader (<= 8 per call) ---------- */
+
+  function applyCachedImagesToDom() {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    var imgs = document.querySelectorAll('img[data-file-id]');
+    for (var i = 0; i < imgs.length; i++) {
+      var fid = imgs[i].getAttribute('data-file-id');
+      if (fid && state.imageCache.has(fid)) {
+        var uri = state.imageCache.get(fid);
+        if (uri && imgs[i].getAttribute('src') !== uri) {
+          imgs[i].setAttribute('src', uri);
+        }
+      }
+    }
+  }
+
+  function hasOptionValue(selectEl, val) {
+    if (!selectEl || !val) return false;
+    for (var i = 0; i < selectEl.options.length; i++) {
+      if (selectEl.options[i].value === val) return true;
+    }
+    return false;
+  }
+
+  function buildDashboardFilter(period) {
+    var p = period || 'month';
+    var now = new Date();
+    if (p === 'today') {
+      var startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      var endToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      return { period: 'today', fromDate: startToday.toISOString(), toDate: endToday.toISOString() };
+    }
+    if (p === 'month') {
+      var startMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+      return { period: 'month', fromDate: startMonth.toISOString(), toDate: now.toISOString() };
+    }
+    return { period: 'all' };
+  }
+
+  function queueThumbnailLoad(fileIds) {
+    if (!state.token && state.authMode !== 'session' && state.authMode !== 'SSO') {
+      return Promise.resolve();
+    }
+    var epoch = state.sessionEpoch;
+    var startedAuthenticated = Boolean(state.user);
+    var unique = [];
+    var seen = new Set();
+    for (var i = 0; i < (fileIds || []).length; i++) {
+      var fid = String(fileIds[i] || '').trim();
+      if (!fid || seen.has(fid) || state.imageCache.has(fid) || state.imageLoadingIds.has(fid)) {
+        continue;
+      }
+      seen.add(fid);
+      unique.push(fid);
+    }
+    if (!unique.length) {
+      applyCachedImagesToDom();
+      return Promise.resolve();
+    }
+
+    var batches = [];
+    for (var idx = 0; idx < unique.length; idx += MAX_IMAGE_BATCH) {
+      batches.push(unique.slice(idx, idx + MAX_IMAGE_BATCH));
+    }
+
+    return batches.reduce(function (chain, batch) {
+      return chain.then(function () {
+        if (epoch !== state.sessionEpoch || (startedAuthenticated && !state.user)) {
+          return;
+        }
+        for (var b = 0; b < batch.length; b++) {
+          state.imageLoadingIds.add(batch[b]);
+        }
+        return runApi('apiGetImagesBatch', state.token, batch)
+          .then(function (res) {
+            if (epoch !== state.sessionEpoch || (startedAuthenticated && !state.user)) {
+              return;
+            }
+            var mapObj = (res && res.data && (res.data.images || res.data)) || {};
+            var keys = Object.keys(mapObj);
+            for (var k = 0; k < keys.length; k++) {
+              if (mapObj[keys[k]]) {
+                state.imageCache.set(keys[k], mapObj[keys[k]]);
+              }
+            }
+            applyCachedImagesToDom();
+          })
+          .catch(function () {})
+          .then(function () {
+            if (epoch !== state.sessionEpoch) {
+              return;
+            }
+            for (var b2 = 0; b2 < batch.length; b2++) {
+              state.imageLoadingIds.delete(batch[b2]);
+            }
+          });
+      });
+    }, Promise.resolve());
+  }
+
+  function queueVisibleProductThumbnails() {
+    var ids = [];
+    for (var i = 0; i < state.products.length; i++) {
+      if (state.products[i].AnhDaiDien_ID) {
+        ids.push(state.products[i].AnhDaiDien_ID);
+      }
+    }
+    if (ids.length) {
+      queueThumbnailLoad(ids);
+    }
+  }
+
+  /* ---------- Module 1: Dashboard ---------- */
+
+  function buildArchiveResultInnerHtml(ar) {
+    if (!ar) {
+      return '';
+    }
+    var safeUrl = sanitizeHttpUrl(ar.archiveUrl || '');
+    var safeXlsx = sanitizeHttpUrl(ar.exportXlsxUrl || '');
+    return 'Đã lưu trữ năm <strong>' + escapeHtml(String(ar.year)) + '</strong>: ' +
+      escapeHtml(String(ar.archivedOrders || 0)) + ' đơn bán, ' +
+      escapeHtml(String(ar.archivedLots || 0)) + ' lô hàng. ' +
+      (safeUrl ? '<a href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer">Mở Google Sheet lưu trữ ↗</a> ' : '') +
+      (safeXlsx ? '<a href="' + escapeHtml(safeXlsx) + '" target="_blank" rel="noopener noreferrer">Tải bản sao .xlsx ↗</a>' : '');
+  }
+
+  function renderDashboard() {
+    var d = state.dashboard;
+    var kpiHtml = '' +
+      '<div class="kpi-card">' +
+        '<div class="kpi-label">Doanh thu thuần</div>' +
+        '<div class="kpi-value">' + escapeHtml(formatVnd(d.doanhThu)) + '</div>' +
+      '</div>' +
+      '<div class="kpi-card">' +
+        '<div class="kpi-label">Số đơn hoàn thành</div>' +
+        '<div class="kpi-value">' + escapeHtml(String(d.soDon)) + '</div>' +
+      '</div>';
+
+    if (isAdmin()) {
+      kpiHtml += '' +
+        '<div class="kpi-card">' +
+          '<div class="kpi-label">Lợi nhuận gộp</div>' +
+          '<div class="kpi-value" style="color: var(--success);">' + escapeHtml(formatVnd(d.loiNhuan || 0)) + '</div>' +
+        '</div>' +
+        '<div class="kpi-card">' +
+          '<div class="kpi-label">Biên lợi nhuận TB</div>' +
+          '<div class="kpi-value">' + escapeHtml(String(d.bienLoiNhuan !== null ? d.bienLoiNhuan : 0)) + '%</div>' +
+        '</div>';
+    }
+    $('dashboard-kpis').innerHTML = kpiHtml;
+
+    var adminBox = $('dashboard-admin-actions');
+    if (isAdmin()) {
+      var defaultYear = new Date().getFullYear() - 1;
+      var archiveHtml = buildArchiveResultInnerHtml(state.lastArchiveResult);
+      var archiveBoxCls = state.lastArchiveResult ? 'alert-box alert-info' : 'alert-box alert-info hidden';
+      adminBox.innerHTML = '' +
+        '<div class="card">' +
+          '<h3 class="card-title">Công cụ quản trị (Admin)</h3>' +
+          '<div class="toolbar">' +
+            '<button type="button" class="btn btn-secondary" data-action="open-users-modal">👥 Quản lý nhân sự (PhanQuyen)</button>' +
+            '<div style="display: flex; gap: 8px; align-items: center; flex: 1 1 280px;">' +
+              '<input id="archive-year-input" type="number" min="2020" max="2100" value="' + escapeHtml(String(defaultYear)) + '" style="max-width: 120px;" aria-label="Năm lưu trữ">' +
+              '<button id="btn-archive-year" type="button" class="btn btn-danger" data-action="archive-year">📦 Khóa sổ &amp; Lưu trữ năm</button>' +
+            '</div>' +
+          '</div>' +
+          '<div id="archive-result" class="' + archiveBoxCls + '">' + archiveHtml + '</div>' +
+        '</div>';
+    } else {
+      adminBox.innerHTML = '';
+    }
+
+    var lowList = d.lowStockProducts && d.lowStockProducts.length
+      ? d.lowStockProducts
+      : state.products.filter(function (p) { return p.TrangThai !== 'NgungBan' && p.TonKho <= p.TonToiThieu; });
+
+    var lowEl = $('dashboard-low-stock');
+    if (!lowList.length) {
+      lowEl.innerHTML = '<div class="empty-state">Tồn kho ổn định — chưa có mẫu hàng dưới ngưỡng tối thiểu.</div>';
+    } else {
+      var rows = '';
+      for (var i = 0; i < lowList.length; i++) {
+        var p = lowList[i];
+        var badge = p.TonKho <= 0
+          ? '<span class="badge badge-danger">Hết hàng</span>'
+          : '<span class="badge badge-warning">Sắp hết</span>';
+        rows += '<tr>' +
+          '<td data-label="Mã SP"><strong>' + escapeHtml(p.MaSP) + '</strong></td>' +
+          '<td data-label="Tên sản phẩm">' + escapeHtml(p.TenSP) + '</td>' +
+          '<td data-label="Màu / Size">' + escapeHtml(p.MauSize || '-') + '</td>' +
+          '<td data-label="Tồn / Tối thiểu" class="num">' + escapeHtml(String(p.TonKho)) + ' / ' + escapeHtml(String(p.TonToiThieu)) + '</td>' +
+          '<td data-label="Trạng thái">' + badge + '</td>' +
+          '<td data-label="Thao tác" class="card-actions">' +
+            '<button type="button" class="btn btn-sm btn-primary" data-action="go-to-lot" data-masp="' + escapeHtml(p.MaSP) + '">Nhập lô</button>' +
+          '</td>' +
+        '</tr>';
+      }
+      lowEl.innerHTML = '' +
+        '<div class="table-scroll">' +
+          '<table class="data-table data-table-to-cards">' +
+            '<thead><tr><th>Mã SP</th><th>Tên sản phẩm</th><th>Màu / Size</th><th class="num">Tồn / Tối thiểu</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>' +
+            '<tbody>' + rows + '</tbody>' +
+          '</table>' +
+        '</div>';
+    }
+
+    var topEl = $('dashboard-top-products');
+    if (!d.topProducts || !d.topProducts.length) {
+      topEl.innerHTML = '<div class="empty-state">Chưa có dữ liệu bán hàng trong kỳ lọc.</div>';
+    } else {
+      var tRows = '';
+      for (var j = 0; j < d.topProducts.length; j++) {
+        var tp = d.topProducts[j];
+        var ma = pickFirst(tp, ['MaSP', 'maSP', 'maSp'], '');
+        var ten = pickFirst(tp, ['TenSP', 'tenSP', 'tenSp'], ma);
+        var sl = Number(pickFirst(tp, ['soLuongBan', 'soLuong', 'SoLuong', 'tongSoLuong'], 0)) || 0;
+        var dt = Number(pickFirst(tp, ['doanhThu', 'DoanhThu'], 0)) || 0;
+        tRows += '<tr>' +
+          '<td data-label="Mã SP"><strong>' + escapeHtml(ma) + '</strong></td>' +
+          '<td data-label="Tên sản phẩm">' + escapeHtml(ten) + '</td>' +
+          '<td data-label="Số lượng bán" class="num">' + escapeHtml(String(sl)) + '</td>' +
+          '<td data-label="Doanh thu" class="num">' + escapeHtml(formatVnd(dt)) + '</td>' +
+        '</tr>';
+      }
+      topEl.innerHTML = '' +
+        '<div class="table-scroll">' +
+          '<table class="data-table data-table-to-cards">' +
+            '<thead><tr><th>Mã SP</th><th>Tên sản phẩm</th><th class="num">Số lượng bán</th><th class="num">Doanh thu</th></tr></thead>' +
+            '<tbody>' + tRows + '</tbody>' +
+          '</table>' +
+        '</div>';
+    }
+  }
+
+  /* ---------- Module 2: Products & Gallery ---------- */
+
+  function populateSelectOptions() {
+    var cats = [];
+    var catSeen = {};
+    for (var i = 0; i < state.products.length; i++) {
+      var c = state.products[i].DanhMuc;
+      if (c && !catSeen[c]) {
+        catSeen[c] = true;
+        cats.push(c);
+      }
+    }
+    var catSelect = $('product-filter-category');
+    var prevCat = catSelect.value || 'ALL';
+    catSelect.innerHTML = '<option value="ALL">Tất cả danh mục</option>' +
+      cats.map(function (cName) {
+        return '<option value="' + escapeHtml(cName) + '">' + escapeHtml(cName) + '</option>';
+      }).join('');
+    catSelect.value = catSeen[prevCat] ? prevCat : 'ALL';
+
+    var prodOptsAll = '<option value="ALL">Tất cả sản phẩm</option>' +
+      state.products.map(function (p) {
+        return '<option value="' + escapeHtml(p.MaSP) + '">' + escapeHtml(p.MaSP + ' — ' + p.TenSP) + '</option>';
+      }).join('');
+    var lotFilterEl = $('lot-filter-masp');
+    var prevLotFilter = lotFilterEl.value || 'ALL';
+    lotFilterEl.innerHTML = prodOptsAll;
+    lotFilterEl.value = prevLotFilter;
+
+    var supProdEl = $('sup-masp');
+    var prevSupMa = supProdEl.value;
+    supProdEl.innerHTML = state.products.map(function (p) {
+      return '<option value="' + escapeHtml(p.MaSP) + '">' + escapeHtml(p.MaSP + ' — ' + p.TenSP + (p.MauSize ? ' (' + p.MauSize + ')' : '')) + '</option>';
+    }).join('');
+    if (prevSupMa) {
+      supProdEl.value = prevSupMa;
+    }
+
+    var saleProdEl = $('sale-masp');
+    var prevSaleMa = saleProdEl.value;
+    saleProdEl.innerHTML = state.products.filter(function (p) {
+      return p.TrangThai !== 'NgungBan';
+    }).map(function (p) {
+      return '<option value="' + escapeHtml(p.MaSP) + '">' +
+        escapeHtml('[' + p.MaSP + '] ' + p.TenSP + (p.MauSize ? ' (' + p.MauSize + ')' : '') + ' — Tồn: ' + p.TonKho) +
+      '</option>';
+    }).join('');
+    if (prevSaleMa && hasOptionValue(saleProdEl, prevSaleMa)) {
+      saleProdEl.value = prevSaleMa;
+    }
+    syncSelectedSaleProduct();
+
+    var custEl = $('sale-makh');
+    var prevCust = custEl.value;
+    custEl.innerHTML = '<option value="KH_LE">Khách lẻ (Tại quầy)</option>' +
+      state.customers.map(function (cust) {
+        return '<option value="' + escapeHtml(cust.MaKH) + '">' +
+          escapeHtml(cust.TenKH + ' (' + cust.SoDienThoai + ' · ' + cust.NhomKH + ')') +
+        '</option>';
+      }).join('');
+    if (prevCust && hasOptionValue(custEl, prevCust)) {
+      custEl.value = prevCust;
+    }
+  }
+
+  function renderProducts() {
+    var headHtml = '<tr>' +
+      '<th>Ảnh</th>' +
+      '<th>Mã SP</th>' +
+      '<th>Tên sản phẩm</th>' +
+      '<th>Danh mục</th>' +
+      '<th>Màu / Size</th>' +
+      '<th class="num">Giá bán</th>' +
+      (isAdmin() ? '<th class="num">Giá vốn BQ</th>' : '') +
+      '<th class="num">Tồn kho</th>' +
+      '<th>Trạng thái</th>' +
+      '<th>Thao tác</th>' +
+    '</tr>';
+    $('products-thead').innerHTML = headHtml;
+
+    var q = state.filters.productQuery.trim().toLowerCase();
+    var cat = state.filters.productCategory;
+    var st = state.filters.productStatus;
+    var lowOnly = state.filters.productLowStockOnly;
+
+    var filtered = state.products.filter(function (p) {
+      if (cat !== 'ALL' && p.DanhMuc !== cat) return false;
+      if (st !== 'ALL' && p.TrangThai !== st) return false;
+      if (lowOnly && p.TonKho > p.TonToiThieu) return false;
+      if (q) {
+        var hay = (p.MaSP + ' ' + p.TenSP + ' ' + p.MauSize + ' ' + p.DanhMuc).toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    var tbody = $('products-tbody');
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="' + (isAdmin() ? '10' : '9') + '" class="empty-state">Không tìm thấy sản phẩm phù hợp.</td></tr>';
+      return;
+    }
+
+    var placeholderSvg = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="#e5e7eb"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#6b7280" font-size="11" font-family="sans-serif">SP</text></svg>');
+
+    var thumbIds = [];
+    tbody.innerHTML = filtered.map(function (p) {
+      if (p.AnhDaiDien_ID) {
+        thumbIds.push(p.AnhDaiDien_ID);
+      }
+      var cachedSrc = p.AnhDaiDien_ID && state.imageCache.has(p.AnhDaiDien_ID)
+        ? state.imageCache.get(p.AnhDaiDien_ID)
+        : placeholderSvg;
+      var stockBadge = p.TonKho <= p.TonToiThieu
+        ? '<span class="badge badge-low-stock">' + escapeHtml(String(p.TonKho)) + ' (Min ' + escapeHtml(String(p.TonToiThieu)) + ')</span>'
+        : '<span>' + escapeHtml(String(p.TonKho)) + '</span>';
+      var statusBadge = p.TrangThai === 'NgungBan'
+        ? '<span class="badge badge-neutral">Ngừng bán</span>'
+        : '<span class="badge badge-success">Đang bán</span>';
+
+      return '<tr>' +
+        '<td data-label="Ảnh"><img class="prod-thumb" alt="' + escapeHtml(p.TenSP) + '" src="' + escapeHtml(cachedSrc) + '" data-file-id="' + escapeHtml(p.AnhDaiDien_ID) + '"></td>' +
+        '<td data-label="Mã SP"><strong>' + escapeHtml(p.MaSP) + '</strong></td>' +
+        '<td data-label="Tên SP">' + escapeHtml(p.TenSP) + '</td>' +
+        '<td data-label="Danh mục">' + escapeHtml(p.DanhMuc || '-') + '</td>' +
+        '<td data-label="Màu / Size">' + escapeHtml(p.MauSize || '-') + '</td>' +
+        '<td data-label="Giá bán" class="num">' + escapeHtml(formatVnd(p.GiaBanNiemYet)) + '</td>' +
+        (isAdmin() ? '<td data-label="Giá vốn BQ" class="num">' + escapeHtml(formatVnd(p.GiaVonBinhQuan || 0)) + '</td>' : '') +
+        '<td data-label="Tồn kho" class="num">' + stockBadge + '</td>' +
+        '<td data-label="Trạng thái">' + statusBadge + '</td>' +
+        '<td data-label="Thao tác" class="card-actions">' +
+          '<button type="button" class="btn btn-sm btn-secondary" data-action="open-product-edit" data-masp="' + escapeHtml(p.MaSP) + '">Sửa</button>' +
+          '<button type="button" class="btn btn-sm btn-secondary" data-action="open-product-duplicate" data-masp="' + escapeHtml(p.MaSP) + '">Nhân bản biến thể</button>' +
+          '<button type="button" class="btn btn-sm btn-primary" data-action="open-gallery" data-masp="' + escapeHtml(p.MaSP) + '">Ảnh</button>' +
+        '</td>' +
+      '</tr>';
+    }).join('');
+
+    if (state.activeTab === 'products' && thumbIds.length) {
+      queueThumbnailLoad(thumbIds);
+    }
+  }
+
+  function openProductModal(mode, maSp) {
+    var isEdit = mode === 'edit';
+    var isDup = mode === 'duplicate';
+    var prod = maSp ? state.products.find(function (p) { return p.MaSP === maSp; }) : null;
+
+    $('prod-is-update').value = isEdit ? 'true' : 'false';
+    $('modal-product-title').textContent = isEdit
+      ? 'Cập nhật sản phẩm'
+      : (isDup ? 'Nhân bản biến thể (SKU mới)' : 'Thêm sản phẩm mới');
+
+    var maInput = $('prod-masp');
+    if (isEdit && prod) {
+      maInput.value = prod.MaSP;
+      maInput.readOnly = true;
+      $('prod-tensp').value = prod.TenSP;
+      $('prod-danhmuc').value = prod.DanhMuc;
+      $('prod-mausize').value = prod.MauSize;
+      $('prod-giaban').value = String(prod.GiaBanNiemYet);
+      $('prod-tontoithieu').value = String(prod.TonToiThieu);
+      $('prod-trangthai').value = prod.TrangThai || 'DangBan';
+      $('prod-anhdaidien').value = prod.AnhDaiDien_ID || '';
+    } else if (isDup && prod) {
+      maInput.value = prod.MaSP + '-';
+      maInput.readOnly = false;
+      $('prod-tensp').value = prod.TenSP;
+      $('prod-danhmuc').value = prod.DanhMuc;
+      $('prod-mausize').value = '';
+      $('prod-mausize').placeholder = 'VD: Đen / L';
+      $('prod-giaban').value = String(prod.GiaBanNiemYet);
+      $('prod-tontoithieu').value = String(prod.TonToiThieu);
+      $('prod-trangthai').value = prod.TrangThai || 'DangBan';
+      $('prod-anhdaidien').value = prod.AnhDaiDien_ID || '';
+    } else {
+      maInput.value = '';
+      maInput.readOnly = false;
+      $('prod-tensp').value = '';
+      $('prod-danhmuc').value = '';
+      $('prod-mausize').value = '';
+      $('prod-giaban').value = '0';
+      $('prod-tontoithieu').value = '5';
+      $('prod-trangthai').value = 'DangBan';
+      $('prod-anhdaidien').value = '';
+    }
+    openModal('modal-product');
+  }
+
+  function renderGalleryGrid() {
+    var grid = $('gallery-grid');
+    var prod = state.products.find(function (p) { return p.MaSP === state.galleryMaSp; });
+    var primaryId = prod ? prod.AnhDaiDien_ID : '';
+
+    if (!state.galleryImages.length) {
+      grid.innerHTML = '<div class="empty-state" style="grid-column: 1 / -1;">Chưa có ảnh chi tiết cho sản phẩm này.</div>';
+      return;
+    }
+
+    var fileIds = [];
+    grid.innerHTML = state.galleryImages.map(function (img) {
+      if (img.FileID) {
+        fileIds.push(img.FileID);
+      }
+      var isPrimary = primaryId && img.FileID === primaryId;
+      var src = state.imageCache.get(img.FileID) || '';
+      return '<div class="gallery-card">' +
+        '<img class="gallery-img" alt="' + escapeHtml(img.LoaiAnh) + '" src="' + escapeHtml(src) + '" data-file-id="' + escapeHtml(img.FileID) + '">' +
+        '<div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">' +
+          '<span class="badge badge-neutral">' + escapeHtml(img.LoaiAnh) + '</span>' +
+          (isPrimary ? '<span class="badge badge-success">Ảnh đại diện</span>' : '') +
+        '</div>' +
+        '<div style="display:flex; gap:6px; flex-wrap:wrap;">' +
+          (!isPrimary ? '<button type="button" class="btn btn-sm btn-secondary" data-action="set-primary-image" data-fileid="' + escapeHtml(img.FileID) + '">Đặt đại diện</button>' : '') +
+          '<button type="button" class="btn btn-sm btn-danger" data-action="delete-image" data-idanh="' + escapeHtml(img.ID_Anh) + '">Xóa</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+
+    if (fileIds.length) {
+      queueThumbnailLoad(fileIds);
+    }
+  }
+
+  function openGalleryModal(maSp) {
+    var epoch = state.sessionEpoch;
+    var reqSeq = ++state.galleryFetchSeq;
+    state.galleryMaSp = maSp;
+    state.galleryImages = [];
+    $('gallery-masp').value = maSp;
+    $('gallery-title').textContent = 'Thư viện ảnh: ' + maSp;
+    $('gallery-file-input').value = '';
+    $('gallery-upload-status').classList.add('hidden');
+    $('gallery-grid').innerHTML = '<div class="empty-state" style="grid-column: 1 / -1;">Đang tải danh sách ảnh...</div>';
+    openModal('modal-gallery');
+
+    return runApi('apiGetProductImages', state.token, maSp)
+      .then(function (res) {
+        if (epoch !== state.sessionEpoch || reqSeq !== state.galleryFetchSeq || !state.user || state.galleryMaSp !== maSp) {
+          return false;
+        }
+        var list = res && res.data ? (Array.isArray(res.data) ? res.data : (res.data.images || [])) : [];
+        state.galleryImages = list.map(normalizeImageMeta);
+        renderGalleryGrid();
+        return true;
+      })
+      .catch(function (err) {
+        if (epoch !== state.sessionEpoch || !state.user) {
+          return false;
+        }
+        if (reqSeq !== state.galleryFetchSeq && !(err && err.code === 'UNAUTHORIZED')) {
+          return false;
+        }
+        handleApiError(err, 'Không tải được thư viện ảnh.');
+        return false;
+      });
+  }
+
+  /* ---------- Module 3: Purchase Lots & Suppliers ---------- */
+
+  function populateLotSuppliersDropdown() {
+    var maSelect = $('lot-masp');
+    var supSelect = $('lot-idnguon');
+    if (!maSelect || !supSelect) {
+      return;
+    }
+    var chosenMa = maSelect.value;
+    var matching = state.suppliers.filter(function (s) {
+      return !chosenMa || s.MaSP === chosenMa;
+    });
+    supSelect.innerHTML = '<option value="">-- Không chọn / Tự nhập --</option>' +
+      matching.map(function (s) {
+        return '<option value="' + escapeHtml(s.ID_Nguon) + '">' + escapeHtml(s.TenShop_Xuong + ' (' + formatVnd(s.GiaThamKhao) + ')') + '</option>';
+      }).join('');
+  }
+
+  function updateLotLiveCost() {
+    var previewEl = $('lot-live-cost');
+    if (!previewEl || !isAdmin()) {
+      return;
+    }
+    var qty = Number($('lot-qty') ? $('lot-qty').value : 0);
+    var price = Number($('lot-gianhap') ? $('lot-gianhap').value : 0);
+    var ship = Number($('lot-phiship') ? $('lot-phiship').value : 0);
+    var cost = computePurchaseLotCost(qty, price, ship);
+    previewEl.textContent = formatVnd(cost);
+  }
+
+  function renderLotsModule() {
+    var isSupTab = state.filters.lotSubTab === 'suppliers';
+    $('lots-import-panel').classList.toggle('hidden', isSupTab);
+    $('lots-suppliers-panel').classList.toggle('hidden', !isSupTab);
+    var subBtns = document.querySelectorAll('[data-action="set-lot-subtab"]');
+    for (var i = 0; i < subBtns.length; i++) {
+      subBtns[i].classList.toggle('active', subBtns[i].getAttribute('data-subtab') === state.filters.lotSubTab);
+    }
+
+    var formContainer = $('lot-form-container');
+    if (isAdmin()) {
+      var prevMa = $('lot-masp') ? $('lot-masp').value : '';
+      var prodOpts = state.products.map(function (p) {
+        return '<option value="' + escapeHtml(p.MaSP) + '">' + escapeHtml(p.MaSP + ' — ' + p.TenSP + (p.MauSize ? ' (' + p.MauSize + ')' : '')) + '</option>';
+      }).join('');
+      var todayStr = new Date().toISOString().slice(0, 10);
+
+      formContainer.innerHTML = '' +
+        '<h3 class="card-title">Nhập lô hàng mới</h3>' +
+        '<form id="lot-create-form">' +
+          '<div class="form-grid">' +
+            '<div class="form-field"><label for="lot-masp">Sản phẩm (MaSP)</label><select id="lot-masp" required>' + prodOpts + '</select></div>' +
+            '<div class="form-field"><label for="lot-idnguon">Nguồn nhập</label><select id="lot-idnguon"></select></div>' +
+            '<div class="form-field"><label for="lot-qty">Số lượng nhập</label><input id="lot-qty" type="number" min="1" step="1" value="10" required></div>' +
+            '<div class="form-field"><label for="lot-gianhap">Giá nhập đơn vị (VNĐ)</label><input id="lot-gianhap" type="number" min="0" step="1000" value="0" required></div>' +
+            '<div class="form-field"><label for="lot-phiship">Phí ship / Thuế cả lô (VNĐ)</label><input id="lot-phiship" type="number" min="0" step="1000" value="0"></div>' +
+            '<div class="form-field"><label for="lot-ngaynhap">Ngày nhập</label><input id="lot-ngaynhap" type="date" value="' + escapeHtml(todayStr) + '"></div>' +
+          '</div>' +
+          '<div class="form-field"><label for="lot-ghichu">Ghi chú lô hàng</label><input id="lot-ghichu" type="text" placeholder="Đợt hàng Thu Đông..."></div>' +
+          '<div class="preview-box"><div class="preview-row"><span>Giá vốn thực tế ước tính / 1 SP:</span><strong id="lot-live-cost">0 đ</strong></div></div>' +
+          '<div class="form-actions"><button id="btn-submit-lot" type="submit" class="btn btn-primary">Xác nhận nhập lô</button></div>' +
+        '</form>';
+      if (prevMa && hasOptionValue($('lot-masp'), prevMa)) {
+        $('lot-masp').value = prevMa;
+      }
+      populateLotSuppliersDropdown();
+      updateLotLiveCost();
+    } else {
+      formContainer.innerHTML = '<div class="alert-box alert-info" style="margin:0;">Chỉ <strong>Admin</strong> mới có quyền nhập giá vốn &amp; tạo lô hàng mới. Nhân viên có thể theo dõi số lượng tồn theo lô và tra cứu/cập nhật link nguồn nhập.</div>';
+    }
+
+    $('lots-thead').innerHTML = '<tr>' +
+      '<th>Mã lô</th>' +
+      '<th>Ngày nhập</th>' +
+      '<th>Mã SP</th>' +
+      '<th class="num">SL nhập</th>' +
+      '<th class="num">Tồn còn lại</th>' +
+      (isAdmin() ? '<th class="num">Giá nhập ĐV</th><th class="num">Phí ship/thuế</th><th class="num">Giá vốn thực tế</th>' : '') +
+      '<th>Ghi chú</th>' +
+    '</tr>';
+
+    var maFilter = state.filters.lotMaSp;
+    var lots = state.lots.filter(function (l) {
+      return maFilter === 'ALL' || l.MaSP === maFilter;
+    });
+    var lotsTbody = $('lots-tbody');
+    if (!lots.length) {
+      lotsTbody.innerHTML = '<tr><td colspan="' + (isAdmin() ? '9' : '6') + '" class="empty-state">Chưa có lô nhập nào.</td></tr>';
+    } else {
+      lotsTbody.innerHTML = lots.map(function (l) {
+        return '<tr>' +
+          '<td data-label="Mã lô"><strong>' + escapeHtml(l.MaLo) + '</strong></td>' +
+          '<td data-label="Ngày nhập">' + escapeHtml(l.NgayNhap) + '</td>' +
+          '<td data-label="Mã SP">' + escapeHtml(l.MaSP) + '</td>' +
+          '<td data-label="SL nhập" class="num">' + escapeHtml(String(l.SoLuongNhap)) + '</td>' +
+          '<td data-label="Tồn còn lại" class="num">' + escapeHtml(String(l.TonConLai)) + '</td>' +
+          (isAdmin()
+            ? '<td data-label="Giá nhập ĐV" class="num">' + escapeHtml(formatVnd(l.GiaNhapDonVi || 0)) + '</td>' +
+              '<td data-label="Phí ship/thuế" class="num">' + escapeHtml(formatVnd(l.PhiShip_Thue || 0)) + '</td>' +
+              '<td data-label="Giá vốn thực tế" class="num"><strong>' + escapeHtml(formatVnd(l.GiaVonThucTe || 0)) + '</strong></td>'
+            : '') +
+          '<td data-label="Ghi chú">' + escapeHtml(l.GhiChu || '-') + '</td>' +
+        '</tr>';
+      }).join('');
+    }
+
+    var supTbody = $('suppliers-tbody');
+    if (!state.suppliers.length) {
+      supTbody.innerHTML = '<tr><td colspan="7" class="empty-state">Chưa có nguồn nhập nào.</td></tr>';
+    } else {
+      supTbody.innerHTML = state.suppliers.map(function (s) {
+        var safeUrl = sanitizeHttpUrl(s.LinkMua);
+        var linkHtml = safeUrl
+          ? '<a class="btn btn-sm btn-secondary btn-link" href="' + escapeHtml(safeUrl) + '" target="_blank" rel="noopener noreferrer">Mở link ↗</a>'
+          : '<span style="color: var(--text-muted);">Không có / URL không hợp lệ</span>';
+        return '<tr>' +
+          '<td data-label="Mã nguồn">' + escapeHtml(s.ID_Nguon) + '</td>' +
+          '<td data-label="Mã SP"><strong>' + escapeHtml(s.MaSP) + '</strong></td>' +
+          '<td data-label="Shop / Xưởng">' + escapeHtml(s.TenShop_Xuong) + '</td>' +
+          '<td data-label="Link mua">' + linkHtml + '</td>' +
+          '<td data-label="Giá tham khảo" class="num">' + escapeHtml(formatVnd(s.GiaThamKhao)) + '</td>' +
+          '<td data-label="Ghi chú">' + escapeHtml(s.GhiChu || '-') + '</td>' +
+          '<td data-label="Thao tác" class="card-actions">' +
+            '<button type="button" class="btn btn-sm btn-secondary" data-action="edit-supplier" data-idnguon="' + escapeHtml(s.ID_Nguon) + '">Sửa</button>' +
+            '<button type="button" class="btn btn-sm btn-danger" data-action="delete-supplier" data-idnguon="' + escapeHtml(s.ID_Nguon) + '">Xóa</button>' +
+          '</td>' +
+        '</tr>';
+      }).join('');
+    }
+  }
+
+  /* ---------- Module 4: Sales Orders & Live Profit Estimator ---------- */
+
+  function getSelectedSaleProduct() {
+    var maSp = $('sale-masp') ? $('sale-masp').value : '';
+    return state.products.find(function (p) { return p.MaSP === maSp; }) || null;
+  }
+
+  function syncSelectedSaleProduct() {
+    var prod = getSelectedSaleProduct();
+    if (prod) {
+      $('sale-giaban').value = String(prod.GiaBanNiemYet || 0);
+      $('sales-stock-badge').textContent = 'Tồn kho hiện tại: ' + prod.TonKho + ' sản phẩm';
+    } else {
+      $('sales-stock-badge').textContent = 'Chưa có sản phẩm khả dụng';
+    }
+    updateSalesLivePreview();
+  }
+
+  function updateSalesLivePreview() {
+    var prod = getSelectedSaleProduct();
+    var qty = Number($('sale-soluong').value);
+    var price = Number($('sale-giaban').value);
+    var discount = Number($('sale-giamgia').value || 0);
+
+    var est = calculateOrderEstimate({
+      soLuong: qty,
+      giaBanThucTe: price,
+      giamGiaPhiSan: discount,
+      giaVonBinhQuan: prod ? (prod.GiaVonBinhQuan || 0) : 0,
+      isAdmin: isAdmin()
+    }, isAdmin());
+
+    var errEl = $('sales-stock-error');
+    var submitBtn = $('btn-submit-order');
+    var stockErrorMsg = '';
+    if (!prod) {
+      stockErrorMsg = 'Vui lòng chọn sản phẩm cần bán.';
+    } else if (!est.valid) {
+      stockErrorMsg = 'Số lượng phải > 0 và đơn giá/giảm giá không được âm.';
+    } else if (prod.TonKho <= 0) {
+      stockErrorMsg = 'Sản phẩm ' + prod.MaSP + ' đã hết hàng (Tồn kho = 0).';
+    } else if (qty > prod.TonKho) {
+      stockErrorMsg = 'Vượt quá tồn kho! Chỉ còn ' + prod.TonKho + ' sản phẩm ' + prod.MaSP + '.';
+    }
+
+    if (stockErrorMsg) {
+      errEl.textContent = stockErrorMsg;
+      errEl.classList.remove('hidden');
+      submitBtn.disabled = true || state.locks.createOrder;
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+      submitBtn.disabled = state.locks.createOrder;
+    }
+
+    var previewHtml = '' +
+      '<div class="preview-row"><span>Đơn giá sau giảm / phí sàn:</span><strong>' + escapeHtml(formatVnd(est.donGiaSauGiam)) + '</strong></div>' +
+      '<div class="preview-row"><span>Doanh thu thuần / Thành tiền:</span><strong>' + escapeHtml(formatVnd(est.doanhThuThuan)) + '</strong></div>';
+
+    if (est.valid && est.isNonPositiveRevenue) {
+      previewHtml += '<div class="alert-box alert-warning" style="margin:6px 0 0;">Lưu ý: Doanh thu thuần &le; 0 (voucher 100% hoặc giảm giá vượt đơn giá).</div>';
+    }
+
+    if (isAdmin() && est.loiNhuan !== null) {
+      var profitColor = est.loiNhuan >= 0 ? 'var(--success)' : 'var(--danger)';
+      previewHtml += '' +
+        '<div class="preview-row"><span>Giá vốn ước tính (BQ):</span><span>' + escapeHtml(formatVnd(est.giaVonUocTinh)) + '</span></div>' +
+        '<div class="preview-row"><span>Lợi nhuận ước tính:</span><strong style="color:' + profitColor + ';">' + escapeHtml(formatVnd(est.loiNhuan)) + '</strong></div>' +
+        '<div class="preview-row"><span>Biên lợi nhuận ước tính:</span><strong>' + escapeHtml(String(est.bienLoiNhuan)) + '%</strong></div>';
+    }
+    $('sales-live-preview').innerHTML = previewHtml;
+  }
+
+  function renderSalesModule() {
+    updateSalesLivePreview();
+
+    $('orders-thead').innerHTML = '<tr>' +
+      '<th>Mã đơn</th>' +
+      '<th>Ngày bán</th>' +
+      '<th>Khách hàng</th>' +
+      '<th>Mã SP</th>' +
+      '<th class="num">SL</th>' +
+      '<th class="num">Giá bán</th>' +
+      '<th class="num">Giảm/Phí</th>' +
+      '<th class="num">Thành tiền</th>' +
+      (isAdmin() ? '<th class="num">Giá vốn AD</th><th class="num">Lợi nhuận</th><th class="num">Biên LN</th>' : '') +
+      '<th>Trạng thái</th>' +
+      '<th>Người tạo</th>' +
+      '<th>Thao tác</th>' +
+    '</tr>';
+
+    var q = state.filters.orderQuery.trim().toLowerCase();
+    var st = state.filters.orderStatus;
+    var filtered = state.orders.filter(function (o) {
+      if (st !== 'ALL' && o.TrangThaiDon !== st) return false;
+      if (q) {
+        var hay = (o.MaDon + ' ' + o.TenKH + ' ' + o.MaSP + ' ' + o.MaKH).toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    var tbody = $('orders-tbody');
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="' + (isAdmin() ? '14' : '11') + '" class="empty-state">Chưa có đơn bán hàng nào.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = filtered.map(function (o) {
+      var isCancelled = o.TrangThaiDon === 'DaHuy';
+      var statusBadge = isCancelled
+        ? '<span class="badge badge-neutral">Đã hủy</span>'
+        : '<span class="badge badge-success">Hoàn thành</span>';
+
+      return '<tr>' +
+        '<td data-label="Mã đơn"><strong>' + escapeHtml(o.MaDon) + '</strong></td>' +
+        '<td data-label="Ngày bán">' + escapeHtml(o.NgayBan) + '</td>' +
+        '<td data-label="Khách hàng">' + escapeHtml(o.TenKH || o.MaKH) + '</td>' +
+        '<td data-label="Mã SP">' + escapeHtml(o.MaSP) + '</td>' +
+        '<td data-label="SL" class="num">' + escapeHtml(String(o.SoLuong)) + '</td>' +
+        '<td data-label="Giá bán" class="num">' + escapeHtml(formatVnd(o.GiaBanThucTe)) + '</td>' +
+        '<td data-label="Giảm / Phí" class="num">' + escapeHtml(formatVnd(o.GiamGia_PhiSan)) + '</td>' +
+        '<td data-label="Thành tiền" class="num"><strong>' + escapeHtml(formatVnd(o.ThanhTien)) + '</strong></td>' +
+        (isAdmin()
+          ? '<td data-label="Giá vốn AD" class="num">' + escapeHtml(formatVnd(o.GiaVonApDung || 0)) + '</td>' +
+            '<td data-label="Lợi nhuận" class="num">' + escapeHtml(formatVnd(o.LoiNhuan || 0)) + '</td>' +
+            '<td data-label="Biên LN" class="num">' + escapeHtml(String(o.BienLoiNhuan || 0)) + '%</td>'
+          : '') +
+        '<td data-label="Trạng thái">' + statusBadge + '</td>' +
+        '<td data-label="Người tạo">' + escapeHtml(o.NguoiTao || '-') + '</td>' +
+        '<td data-label="Thao tác" class="card-actions">' +
+          (!isCancelled ? '<button type="button" class="btn btn-sm btn-danger" data-action="cancel-order" data-madon="' + escapeHtml(o.MaDon) + '">Hủy đơn</button>' : '<span style="color:var(--text-muted); font-size:12px;">Đã hoàn kho</span>') +
+        '</td>' +
+      '</tr>';
+    }).join('');
+  }
+
+  /* ---------- Module 5: Customers ---------- */
+
+  function renderCustomersModule() {
+    var stats = {};
+    for (var i = 0; i < state.orders.length; i++) {
+      var o = state.orders[i];
+      if (o.TrangThaiDon === 'DaHuy' || !o.MaKH) {
+        continue;
+      }
+      if (!stats[o.MaKH]) {
+        stats[o.MaKH] = { count: 0, total: 0 };
+      }
+      stats[o.MaKH].count += 1;
+      stats[o.MaKH].total += o.ThanhTien;
+    }
+
+    var qRaw = state.filters.customerQuery.trim();
+    var qLower = qRaw.toLowerCase();
+    var qPhone = normalizePhone(qRaw);
+    var grp = state.filters.customerGroup;
+
+    var filtered = state.customers.filter(function (c) {
+      if (grp !== 'ALL' && c.NhomKH !== grp) return false;
+      if (qLower) {
+        var textMatch = (c.TenKH + ' ' + c.MaKH + ' ' + c.SoDienThoai).toLowerCase().indexOf(qLower) !== -1;
+        var phoneMatch = qPhone && c.SoDienThoai.indexOf(qPhone) !== -1;
+        if (!textMatch && !phoneMatch) return false;
+      }
+      return true;
+    });
+
+    var tbody = $('customers-tbody');
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Chưa có khách hàng phù hợp.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = filtered.map(function (c) {
+      var st = stats[c.MaKH] || { count: 0, total: 0 };
+      var orderCount = c.soDon !== undefined ? c.soDon : st.count;
+      var totalSpend = c.tongChiTieu !== undefined ? c.tongChiTieu : st.total;
+      var badgeCls = c.NhomKH === 'VIP' ? 'badge-warning' : (c.NhomKH === 'Sỉ' ? 'badge-admin' : 'badge-neutral');
+      return '<tr>' +
+        '<td data-label="Mã KH"><strong>' + escapeHtml(c.MaKH) + '</strong></td>' +
+        '<td data-label="Tên khách">' + escapeHtml(c.TenKH) + '</td>' +
+        '<td data-label="Số điện thoại">' + escapeHtml(c.SoDienThoai) + '</td>' +
+        '<td data-label="Nhóm"><span class="badge ' + badgeCls + '">' + escapeHtml(c.NhomKH) + '</span></td>' +
+        '<td data-label="Số đơn" class="num">' + escapeHtml(String(orderCount)) + '</td>' +
+        '<td data-label="Tổng chi tiêu" class="num">' + escapeHtml(formatVnd(totalSpend)) + '</td>' +
+        '<td data-label="Ghi chú">' + escapeHtml(c.GhiChu || '-') + '</td>' +
+        '<td data-label="Thao tác" class="card-actions">' +
+          '<button type="button" class="btn btn-sm btn-secondary" data-action="edit-customer" data-makh="' + escapeHtml(c.MaKH) + '">Sửa</button>' +
+        '</td>' +
+      '</tr>';
+    }).join('');
+  }
+
+  function openCustomerModal(customer, quickMode) {
+    $('cust-quick-mode').value = quickMode ? 'true' : 'false';
+    if (customer) {
+      $('modal-customer-title').textContent = 'Cập nhật khách hàng';
+      $('cust-makh').value = customer.MaKH;
+      $('cust-tenkh').value = customer.TenKH;
+      $('cust-sdt').value = customer.SoDienThoai;
+      $('cust-nhom').value = customer.NhomKH || 'Lẻ';
+      $('cust-ghichu').value = customer.GhiChu || '';
+    } else {
+      $('modal-customer-title').textContent = quickMode ? 'Thêm nhanh khách hàng mới' : 'Thêm khách hàng mới';
+      $('cust-makh').value = '';
+      $('cust-tenkh').value = '';
+      $('cust-sdt').value = '';
+      $('cust-nhom').value = 'Lẻ';
+      $('cust-ghichu').value = '';
+    }
+    openModal('modal-customer');
+  }
+
+  /* ---------- Admin Users Modal ---------- */
+
+  function renderUsersTable() {
+    var tbody = $('users-tbody');
+    if (!state.users.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">Chưa có dữ liệu nhân sự.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.users.map(function (u) {
+      var locked = u.trangThai === 'Locked';
+      return '<tr>' +
+        '<td data-label="Email">' + escapeHtml(u.email) + '</td>' +
+        '<td data-label="Họ tên">' + escapeHtml(u.hoTen) + '</td>' +
+        '<td data-label="Vai trò"><span class="badge ' + (u.vaiTro === 'Admin' ? 'badge-admin' : 'badge-staff') + '">' + escapeHtml(u.vaiTro) + '</span></td>' +
+        '<td data-label="Trạng thái"><span class="badge ' + (locked ? 'badge-danger' : 'badge-success') + '">' + escapeHtml(u.trangThai) + '</span></td>' +
+        '<td data-label="Thao tác" class="card-actions">' +
+          '<button type="button" class="btn btn-sm btn-secondary" data-action="edit-user" data-email="' + escapeHtml(u.email) + '">Sửa</button>' +
+          '<button type="button" class="btn btn-sm ' + (locked ? 'btn-primary' : 'btn-danger') + '" data-action="toggle-user-status" data-email="' + escapeHtml(u.email) + '">' + (locked ? 'Mở khóa' : 'Khóa') + '</button>' +
+        '</td>' +
+      '</tr>';
+    }).join('');
+  }
+
+  function openUsersModal() {
+    if (!isAdmin()) {
+      return Promise.resolve(false);
+    }
+    var epoch = state.sessionEpoch;
+    var reqSeq = ++state.usersFetchSeq;
+    openModal('modal-users');
+    return runApi('apiManageUsers', state.token, 'list', {})
+      .then(function (res) {
+        if (epoch !== state.sessionEpoch || reqSeq !== state.usersFetchSeq || !isAdmin()) {
+          return false;
+        }
+        var list = res && res.data ? (Array.isArray(res.data) ? res.data : (res.data.users || [])) : [];
+        state.users = list.map(normalizeUser).filter(Boolean);
+        renderUsersTable();
+        return true;
+      })
+      .catch(function (err) {
+        if (epoch !== state.sessionEpoch || !state.user) {
+          return false;
+        }
+        if (reqSeq !== state.usersFetchSeq && !(err && err.code === 'UNAUTHORIZED')) {
+          return false;
+        }
+        handleApiError(err, 'Không tải được danh sách nhân sự.');
+        return false;
+      });
+  }
+
+  /* ---------- Full Bootstrap & Refresh ---------- */
+
+  function renderAllModules() {
+    populateSelectOptions();
+    renderDashboard();
+    renderProducts();
+    renderLotsModule();
+    renderSalesModule();
+    renderCustomersModule();
+  }
+
+  function refreshCustomersList() {
+    if (!state.user) {
+      return Promise.resolve(false);
+    }
+    var epoch = state.sessionEpoch;
+    var reqSeq = ++state.customerFetchSeq;
+    return runApi('apiListCustomers', state.token, {})
+      .then(function (res) {
+        if (epoch !== state.sessionEpoch || reqSeq !== state.customerFetchSeq || !state.user) {
+          return false;
+        }
+        var list = res && Array.isArray(res.data) ? res.data : [];
+        state.customers = list.map(normalizeCustomer);
+        populateSelectOptions();
+        renderCustomersModule();
+        return true;
+      })
+      .catch(function (err) {
+        if (epoch !== state.sessionEpoch || !state.user) {
+          return false;
+        }
+        if (err && err.code === 'UNAUTHORIZED') {
+          handleApiError(err, 'Phiên đăng nhập đã hết hạn.');
+        }
+        return false;
+      });
+  }
+
+  function loadBootstrapData() {
+    var epoch = state.sessionEpoch;
+    var bootSeq = ++state.bootstrapFetchSeq;
+    var custSeq = ++state.customerFetchSeq;
+    var dashSeq = ++state.dashboardFetchSeq;
+    var startedAuthenticated = Boolean(state.user);
+
+    return Promise.all([
+      runApi('apiGetBootstrapData', state.token),
+      runApi('apiListCustomers', state.token, {}).catch(function (err) {
+        if (err && err.code === 'UNAUTHORIZED' && epoch === state.sessionEpoch) {
+          throw err;
+        }
+        return null;
+      })
+    ]).then(function (results) {
+      if (epoch !== state.sessionEpoch || bootSeq !== state.bootstrapFetchSeq || (startedAuthenticated && !state.user)) {
+        return { applied: false };
+      }
+      var res = results[0];
+      var custRes = results[1];
+      var d = (res && res.data) || {};
+      if (d.user) {
+        state.user = normalizeUser(d.user);
+      }
+      if (dashSeq === state.dashboardFetchSeq) {
+        state.dashboard = normalizeDashboard(d.dashboard);
+      }
+      state.products = (d.products || []).map(normalizeProduct);
+      if (custSeq === state.customerFetchSeq) {
+        var rawCustomers = (custRes && Array.isArray(custRes.data)) ? custRes.data : (d.customers || []);
+        state.customers = rawCustomers.map(normalizeCustomer);
+      }
+      state.suppliers = (d.suppliers || []).map(normalizeSupplier);
+      state.orders = (d.recentOrders || d.orders || []).map(normalizeOrder);
+      state.lots = (d.recentLots || d.lots || []).map(normalizeLot);
+      showAppShell();
+      renderAllModules();
+      queueVisibleProductThumbnails();
+      return { applied: true };
+    }).catch(function (err) {
+      if (epoch !== state.sessionEpoch) {
+        return { applied: false };
+      }
+      if (bootSeq !== state.bootstrapFetchSeq && !(err && err.code === 'UNAUTHORIZED')) {
+        return { applied: false };
+      }
+      throw err;
+    });
+  }
+
+  function refreshDashboardOnly() {
+    if (!state.user) {
+      return Promise.resolve(false);
+    }
+    var epoch = state.sessionEpoch;
+    var dashSeq = ++state.dashboardFetchSeq;
+    var filter = buildDashboardFilter(state.dashboardPeriod);
+    return runApi('apiGetDashboard', state.token, filter)
+      .then(function (res) {
+        if (epoch !== state.sessionEpoch || dashSeq !== state.dashboardFetchSeq || !state.user) {
+          return false;
+        }
+        state.dashboard = normalizeDashboard(res && res.data);
+        renderDashboard();
+        return true;
+      })
+      .catch(function (err) {
+        if (epoch !== state.sessionEpoch || !state.user) {
+          return false;
+        }
+        if (dashSeq !== state.dashboardFetchSeq && !(err && err.code === 'UNAUTHORIZED')) {
+          return false;
+        }
+        handleApiError(err, 'Không thể làm mới bảng tổng quan.');
+        return false;
+      });
+  }
+
+  /* ---------- Event Listeners & Virtual Keyboard Handler ---------- */
+
+  function setupKeyboardNavHandling() {
+    var baselineHeight = typeof window !== 'undefined' ? window.innerHeight : 0;
+    var blurTimer = null;
+
+    function evaluateKeyboard() {
+      var active = document.activeElement;
+      var vh = (typeof window !== 'undefined' && window.visualViewport && window.visualViewport.height)
+        ? window.visualViewport.height
+        : (typeof window !== 'undefined' ? window.innerHeight : 0);
+      var hide = shouldHideNavForKeyboard({
+        viewportHeight: vh,
+        baselineHeight: baselineHeight,
+        activeTagName: active ? active.tagName : '',
+        activeInputType: active && active.type ? active.type : ''
+      });
+      document.body.classList.toggle('keyboard-open', hide);
+    }
+
+    document.addEventListener('focusin', function () {
+      if (blurTimer) {
+        clearTimeout(blurTimer);
+        blurTimer = null;
+      }
+      evaluateKeyboard();
+    });
+
+    document.addEventListener('focusout', function () {
+      if (blurTimer) {
+        clearTimeout(blurTimer);
+      }
+      blurTimer = setTimeout(evaluateKeyboard, 120);
+    });
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('orientationchange', function () {
+        setTimeout(function () {
+          baselineHeight = window.innerHeight;
+          evaluateKeyboard();
+        }, 250);
+      });
+      if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+        window.visualViewport.addEventListener('resize', evaluateKeyboard);
+      }
+    }
+  }
+
+  function bindUiEvents() {
+    /* Login Form */
+    $('login-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (state.locks.login) return;
+      var email = $('login-email').value.trim().toLowerCase();
+      var pin = $('login-pin').value.trim();
+      if (!email || !pin) {
+        showLoginGate('Vui lòng nhập đầy đủ Email và mã PIN.');
+        return;
+      }
+      state.locks.login = true;
+      $('btn-login-submit').disabled = true;
+      $('login-error').classList.add('hidden');
+      var loginEpoch = state.sessionEpoch;
+
+      runApi('apiLogin', email, pin)
+        .then(function (res) {
+          if (loginEpoch !== state.sessionEpoch) {
+            return { applied: false };
+          }
+          var d = (res && res.data) || {};
+          clearClientSession();
+          saveLocalToken(d.token || '');
+          state.user = normalizeUser(d.user);
+          loginEpoch = state.sessionEpoch;
+          state.locks.login = true;
+          $('btn-login-submit').disabled = true;
+          $('login-pin').value = '';
+          return loadBootstrapData();
+        })
+        .catch(function (err) {
+          if (loginEpoch !== state.sessionEpoch) {
+            return;
+          }
+          clearClientSession();
+          showLoginGate((err && err.message) || 'Đăng nhập thất bại.');
+        })
+        .then(function () {
+          if (loginEpoch !== state.sessionEpoch) {
+            return;
+          }
+          state.locks.login = false;
+          $('btn-login-submit').disabled = false;
+        });
+    });
+
+    /* Delegated Click Actions */
+    document.addEventListener('click', function (e) {
+      var target = e.target.closest('[data-action]');
+      if (!target) return;
+      var action = target.getAttribute('data-action');
+
+      if (action === 'toggle-pin') {
+        var pinEl = $('login-pin');
+        var isPwd = pinEl.type === 'password';
+        pinEl.type = isPwd ? 'text' : 'password';
+        target.textContent = isPwd ? 'Ẩn' : 'Hiện';
+        return;
+      }
+
+      if (action === 'open-install-guide') {
+        openModal('modal-install-guide');
+        return;
+      }
+
+      if (action === 'close-modal') {
+        closeModal(target.getAttribute('data-modal'));
+        return;
+      }
+
+      if (action === 'switch-tab') {
+        switchTab(target.getAttribute('data-tab'));
+        return;
+      }
+
+      if (action === 'refresh-all') {
+        var refreshEpoch = state.sessionEpoch;
+        loadBootstrapData()
+          .then(function (result) {
+            if (refreshEpoch === state.sessionEpoch && result && result.applied) {
+              showToast('Đã làm mới dữ liệu.', 'success');
+            }
+          })
+          .catch(function (err) {
+            if (refreshEpoch !== state.sessionEpoch) {
+              return;
+            }
+            handleApiError(err, 'Không làm mới được dữ liệu.');
+          });
+        return;
+      }
+
+      if (action === 'logout') {
+        var tok = state.token;
+        clearClientSession();
+        showLoginGate('');
+        if (tok) {
+          runApi('apiLogout', tok).catch(function () {});
+        }
+        return;
+      }
+
+      if (action === 'set-dashboard-period') {
+        state.dashboardPeriod = target.getAttribute('data-period') || 'month';
+        var pBtns = document.querySelectorAll('[data-action="set-dashboard-period"]');
+        for (var i = 0; i < pBtns.length; i++) {
+          pBtns[i].classList.toggle('active', pBtns[i] === target);
+        }
+        refreshDashboardOnly();
+        return;
+      }
+
+      if (action === 'go-to-lot') {
+        var ma = target.getAttribute('data-masp') || '';
+        state.filters.lotSubTab = 'import';
+        switchTab('lots');
+        renderLotsModule();
+        if (isAdmin() && $('lot-masp') && ma) {
+          $('lot-masp').value = ma;
+          populateLotSuppliersDropdown();
+        }
+        return;
+      }
+
+      if (action === 'open-users-modal') {
+        openUsersModal();
+        return;
+      }
+
+      if (action === 'archive-year') {
+        if (!isAdmin() || state.locks.archiveYear) return;
+        var yr = Number($('archive-year-input') ? $('archive-year-input').value : 0);
+        if (!Number.isInteger(yr) || yr < 2020) {
+          showToast('Năm lưu trữ không hợp lệ.', 'error');
+          return;
+        }
+        if (typeof window !== 'undefined' && !window.confirm('Xác nhận khóa sổ & lưu trữ các đơn bán và lô hết tồn của năm ' + yr + '?')) {
+          return;
+        }
+        var archiveEpoch = state.sessionEpoch;
+        state.locks.archiveYear = true;
+        target.disabled = true;
+        runApi('apiArchiveYear', state.token, yr)
+          .then(function (res) {
+            if (archiveEpoch !== state.sessionEpoch || !isAdmin()) {
+              return;
+            }
+            var d = (res && res.data) || {};
+            state.lastArchiveResult = {
+              year: d.year !== undefined ? d.year : yr,
+              archivedOrders: d.archivedOrders !== undefined ? d.archivedOrders : (d.archivedOrdersCount || 0),
+              archivedLots: d.archivedLots !== undefined ? d.archivedLots : (d.archivedLotsCount || 0),
+              archiveUrl: sanitizeHttpUrl(d.archiveUrl || ''),
+              exportXlsxUrl: sanitizeHttpUrl(d.exportXlsxUrl || '')
+            };
+            renderDashboard();
+            return loadBootstrapData();
+          })
+          .catch(function (err) {
+            if (archiveEpoch !== state.sessionEpoch) return;
+            handleApiError(err, 'Lưu trữ năm thất bại.');
+          })
+          .then(function () {
+            if (archiveEpoch !== state.sessionEpoch) return;
+            state.locks.archiveYear = false;
+            if ($('btn-archive-year')) $('btn-archive-year').disabled = false;
+          });
+        return;
+      }
+
+      if (action === 'open-product-create') {
+        openProductModal('create');
+        return;
+      }
+
+      if (action === 'open-product-edit') {
+        openProductModal('edit', target.getAttribute('data-masp'));
+        return;
+      }
+
+      if (action === 'open-product-duplicate') {
+        openProductModal('duplicate', target.getAttribute('data-masp'));
+        return;
+      }
+
+      if (action === 'open-gallery') {
+        openGalleryModal(target.getAttribute('data-masp'));
+        return;
+      }
+
+      if (action === 'set-primary-image') {
+        var fid = target.getAttribute('data-fileid');
+        var maSpPrimary = state.galleryMaSp;
+        var prod = state.products.find(function (p) { return p.MaSP === maSpPrimary; });
+        if (!prod || !fid) return;
+        var primaryEpoch = state.sessionEpoch;
+        runApi('apiSaveProduct', state.token, {
+          MaSP: prod.MaSP,
+          TenSP: prod.TenSP,
+          DanhMuc: prod.DanhMuc,
+          MauSize: prod.MauSize,
+          GiaBanNiemYet: prod.GiaBanNiemYet,
+          TonToiThieu: prod.TonToiThieu,
+          TrangThai: prod.TrangThai,
+          AnhDaiDien_ID: fid,
+          mode: 'update',
+          isUpdate: true
+        })
+          .then(function () {
+            if (primaryEpoch !== state.sessionEpoch || !state.user) return;
+            var currentProd = state.products.find(function (p) { return p.MaSP === maSpPrimary; });
+            if (currentProd) {
+              currentProd.AnhDaiDien_ID = fid;
+            }
+            if (state.galleryMaSp === maSpPrimary) {
+              renderGalleryGrid();
+            }
+            renderProducts();
+            showToast('Đã đặt làm ảnh đại diện.', 'success');
+          })
+          .catch(function (err) {
+            if (primaryEpoch !== state.sessionEpoch) return;
+            handleApiError(err, 'Không cập nhật được ảnh đại diện.');
+          });
+        return;
+      }
+
+      if (action === 'delete-image') {
+        var idAnh = target.getAttribute('data-idanh');
+        if (!idAnh) return;
+        if (typeof window !== 'undefined' && !window.confirm('Xóa ảnh này khỏi sản phẩm và chuyển vào thùng rác Drive?')) {
+          return;
+        }
+        var delImgEpoch = state.sessionEpoch;
+        var maSpDel = state.galleryMaSp;
+        runApi('apiDeleteProductImage', state.token, idAnh)
+          .then(function (res) {
+            if (delImgEpoch !== state.sessionEpoch || !state.user) return;
+            state.galleryImages = state.galleryImages.filter(function (img) { return img.ID_Anh !== idAnh; });
+            var prod = state.products.find(function (p) { return p.MaSP === maSpDel; });
+            if (prod && res && res.data) {
+              var nextPrimary = res.data.nextPrimaryFileId !== undefined ? res.data.nextPrimaryFileId : res.data.anhDaiDienId;
+              if (nextPrimary !== undefined && nextPrimary !== null) {
+                prod.AnhDaiDien_ID = nextPrimary || '';
+              }
+            }
+            if (state.galleryMaSp === maSpDel) {
+              renderGalleryGrid();
+            }
+            renderProducts();
+            showToast('Đã xóa ảnh.', 'success');
+          })
+          .catch(function (err) {
+            if (delImgEpoch !== state.sessionEpoch) return;
+            handleApiError(err, 'Không xóa được ảnh.');
+          });
+        return;
+      }
+
+      if (action === 'set-lot-subtab') {
+        state.filters.lotSubTab = target.getAttribute('data-subtab') || 'import';
+        renderLotsModule();
+        return;
+      }
+
+      if (action === 'edit-supplier') {
+        var idNg = target.getAttribute('data-idnguon');
+        var sup = state.suppliers.find(function (s) { return s.ID_Nguon === idNg; });
+        if (!sup) return;
+        $('sup-id').value = sup.ID_Nguon;
+        $('sup-masp').value = sup.MaSP;
+        $('sup-ten').value = sup.TenShop_Xuong;
+        $('sup-link').value = sup.LinkMua;
+        $('sup-gia').value = String(sup.GiaThamKhao);
+        $('sup-ghichu').value = sup.GhiChu;
+        return;
+      }
+
+      if (action === 'reset-supplier-form') {
+        $('supplier-form').reset();
+        $('sup-id').value = '';
+        return;
+      }
+
+      if (action === 'delete-supplier') {
+        var delId = target.getAttribute('data-idnguon');
+        if (!delId) return;
+        if (typeof window !== 'undefined' && !window.confirm('Xóa nguồn nhập ' + delId + '?')) {
+          return;
+        }
+        var delSupEpoch = state.sessionEpoch;
+        runApi('apiDeleteSupplier', state.token, delId)
+          .then(function () {
+            if (delSupEpoch !== state.sessionEpoch || !state.user) return;
+            state.suppliers = state.suppliers.filter(function (s) { return s.ID_Nguon !== delId; });
+            renderLotsModule();
+            showToast('Đã xóa nguồn nhập.', 'success');
+          })
+          .catch(function (err) {
+            if (delSupEpoch !== state.sessionEpoch) return;
+            handleApiError(err, 'Không xóa được nguồn nhập.');
+          });
+        return;
+      }
+
+      if (action === 'cancel-order') {
+        if (state.locks.cancelOrder) return;
+        var maDon = target.getAttribute('data-madon');
+        if (!maDon) return;
+        if (typeof window !== 'undefined' && !window.confirm('Xác nhận hủy đơn ' + maDon + ' và hoàn trả tồn kho?')) {
+          return;
+        }
+        var cancelEpoch = state.sessionEpoch;
+        state.locks.cancelOrder = true;
+        target.disabled = true;
+        runApi('apiCancelSalesOrder', state.token, maDon)
+          .then(function () {
+            if (cancelEpoch !== state.sessionEpoch) return;
+            showToast('Đã hủy đơn ' + maDon + ' và hoàn kho.', 'success');
+            return loadBootstrapData();
+          })
+          .catch(function (err) {
+            if (cancelEpoch !== state.sessionEpoch) return;
+            handleApiError(err, 'Không thể hủy đơn hàng.');
+          })
+          .then(function () {
+            if (cancelEpoch !== state.sessionEpoch) return;
+            state.locks.cancelOrder = false;
+            target.disabled = false;
+          });
+        return;
+      }
+
+      if (action === 'open-customer-create') {
+        openCustomerModal(null, false);
+        return;
+      }
+
+      if (action === 'open-customer-quick') {
+        openCustomerModal(null, true);
+        return;
+      }
+
+      if (action === 'edit-customer') {
+        var maKh = target.getAttribute('data-makh');
+        var cust = state.customers.find(function (c) { return c.MaKH === maKh; });
+        if (cust) openCustomerModal(cust, false);
+        return;
+      }
+
+      if (action === 'edit-user') {
+        var uEmail = String(target.getAttribute('data-email') || '').trim().toLowerCase();
+        var uObj = state.users.find(function (u) {
+          return String(u.email || '').trim().toLowerCase() === uEmail;
+        });
+        if (!uObj) return;
+        $('user-email').value = uObj.email;
+        $('user-hoten').value = uObj.hoTen;
+        $('user-vaitro').value = uObj.vaiTro;
+        $('user-pin').value = '';
+        $('user-trangthai').value = uObj.trangThai || 'Active';
+        return;
+      }
+
+      if (action === 'toggle-user-status') {
+        if (!isAdmin() || state.locks.manageUsers) return;
+        var tEmail = String(target.getAttribute('data-email') || '').trim().toLowerCase();
+        var tObj = state.users.find(function (u) {
+          return String(u.email || '').trim().toLowerCase() === tEmail;
+        });
+        if (!tObj) return;
+        var isCurrentlyLocked = tObj.trangThai === 'Locked';
+        var nextAction = isCurrentlyLocked ? 'unlock' : 'lock';
+        var nextStatus = isCurrentlyLocked ? 'Active' : 'Locked';
+        var toggleEpoch = state.sessionEpoch;
+        state.locks.manageUsers = true;
+        runApi('apiManageUsers', state.token, nextAction, { email: tObj.email, trangThai: nextStatus })
+          .then(function () {
+            if (toggleEpoch !== state.sessionEpoch || !isAdmin()) return;
+            tObj.trangThai = nextStatus;
+            renderUsersTable();
+            showToast('Đã cập nhật trạng thái ' + tObj.email, 'success');
+          })
+          .catch(function (err) {
+            if (toggleEpoch !== state.sessionEpoch) return;
+            handleApiError(err, 'Không cập nhật được trạng thái.');
+          })
+          .then(function () {
+            if (toggleEpoch !== state.sessionEpoch) return;
+            state.locks.manageUsers = false;
+          });
+      }
+    });
+
+    /* Close Modal on Backdrop Click */
+    var backdrops = document.querySelectorAll('.modal-backdrop');
+    for (var m = 0; m < backdrops.length; m++) {
+      backdrops[m].addEventListener('click', function (ev) {
+        if (ev.target === this) {
+          this.classList.add('hidden');
+        }
+      });
+    }
+
+    /* Product Filters */
+    $('product-search').addEventListener('input', function () {
+      state.filters.productQuery = this.value;
+      renderProducts();
+    });
+    $('product-filter-category').addEventListener('change', function () {
+      state.filters.productCategory = this.value;
+      renderProducts();
+    });
+    $('product-filter-status').addEventListener('change', function () {
+      state.filters.productStatus = this.value;
+      renderProducts();
+    });
+    $('product-filter-lowstock').addEventListener('change', function () {
+      state.filters.productLowStockOnly = this.checked;
+      renderProducts();
+    });
+
+    /* Product Save Form */
+    $('product-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (state.locks.saveProduct) return;
+      var isUpd = $('prod-is-update').value === 'true';
+      var dto = {
+        MaSP: $('prod-masp').value.trim(),
+        TenSP: $('prod-tensp').value.trim(),
+        DanhMuc: $('prod-danhmuc').value.trim(),
+        MauSize: $('prod-mausize').value.trim(),
+        GiaBanNiemYet: Number($('prod-giaban').value) || 0,
+        TonToiThieu: Number($('prod-tontoithieu').value) || 0,
+        TrangThai: $('prod-trangthai').value || 'DangBan',
+        AnhDaiDien_ID: $('prod-anhdaidien').value || '',
+        mode: isUpd ? 'update' : 'create',
+        isUpdate: isUpd
+      };
+      if (!dto.MaSP || !dto.TenSP) {
+        showToast('Vui lòng nhập Mã SP và Tên sản phẩm.', 'error');
+        return;
+      }
+      var prodEpoch = state.sessionEpoch;
+      state.locks.saveProduct = true;
+      $('btn-save-product').disabled = true;
+      runApi('apiSaveProduct', state.token, dto)
+        .then(function () {
+          if (prodEpoch !== state.sessionEpoch) return;
+          closeModal('modal-product');
+          showToast('Đã lưu sản phẩm ' + dto.MaSP, 'success');
+          return loadBootstrapData();
+        })
+        .catch(function (err) {
+          if (prodEpoch !== state.sessionEpoch) return;
+          handleApiError(err, 'Không thể lưu sản phẩm.');
+        })
+        .then(function () {
+          if (prodEpoch !== state.sessionEpoch) return;
+          state.locks.saveProduct = false;
+          $('btn-save-product').disabled = false;
+        });
+    });
+
+    /* Gallery Sequential Client Canvas Compression & Upload */
+    $('gallery-upload-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (state.locks.uploadImage) return;
+      var files = $('gallery-file-input').files;
+      var maSp = $('gallery-masp').value;
+      if (!files || !files.length || !maSp) {
+        showToast('Vui lòng chọn ít nhất 1 ảnh.', 'error');
+        return;
+      }
+      var loaiAnh = $('gallery-loaianh').value || 'AnhMau';
+      var setPrimary = $('gallery-set-primary').checked;
+      var statusEl = $('gallery-upload-status');
+      statusEl.classList.remove('hidden');
+
+      var uploadEpoch = state.sessionEpoch;
+      state.locks.uploadImage = true;
+      $('btn-upload-images').disabled = true;
+
+      (async function () {
+        try {
+          var baseThuTu = state.galleryImages.length;
+          for (var i = 0; i < files.length; i++) {
+            if (uploadEpoch !== state.sessionEpoch || !state.user) {
+              return;
+            }
+            statusEl.textContent = 'Đang nén ảnh ' + (i + 1) + '/' + files.length + '...';
+            var compressed = await compressImageFile(files[i], { maxWidth: 1000, quality: 0.82 });
+            if (uploadEpoch !== state.sessionEpoch || !state.user) {
+              return;
+            }
+            statusEl.textContent = 'Đang tải ảnh ' + (i + 1) + '/' + files.length + ' (' + Math.round(compressed.sizeBytes / 1024) + ' KB)...';
+            var res = await runApi('apiUploadProductImage', state.token, {
+              maSp: maSp,
+              base64Data: compressed.base64Data,
+              mimeType: compressed.mimeType,
+              loaiAnh: loaiAnh,
+              thuTu: baseThuTu + i + 1,
+              setAsPrimary: setPrimary && i === 0
+            });
+            if (uploadEpoch !== state.sessionEpoch || !state.user) {
+              return;
+            }
+            var uploaded = (res && res.data) || {};
+            var newFileId = uploaded.fileId || uploaded.FileID || '';
+            if (newFileId) {
+              state.imageCache.set(newFileId, compressed.dataUrl);
+            }
+          }
+          if (uploadEpoch !== state.sessionEpoch || !state.user) {
+            return;
+          }
+          showToast('Đã tải lên ' + files.length + ' ảnh thành công.', 'success');
+          $('gallery-file-input').value = '';
+          statusEl.classList.add('hidden');
+          var bootRes = await loadBootstrapData();
+          if (uploadEpoch === state.sessionEpoch && bootRes && bootRes.applied && state.user) {
+            openGalleryModal(maSp);
+          }
+        } catch (err) {
+          if (uploadEpoch !== state.sessionEpoch) {
+            return;
+          }
+          statusEl.textContent = (err && err.message) || 'Tải ảnh thất bại.';
+          handleApiError(err, 'Tải ảnh thất bại.');
+        } finally {
+          if (uploadEpoch === state.sessionEpoch) {
+            state.locks.uploadImage = false;
+            $('btn-upload-images').disabled = false;
+          }
+        }
+      })();
+    });
+
+    /* Lots Filter & Delegated Lot Form Events */
+    $('lot-filter-masp').addEventListener('change', function () {
+      state.filters.lotMaSp = this.value;
+      renderLotsModule();
+    });
+
+    $('lot-form-container').addEventListener('change', function (e) {
+      if (e.target && e.target.id === 'lot-masp') {
+        populateLotSuppliersDropdown();
+      }
+    });
+
+    $('lot-form-container').addEventListener('input', function (e) {
+      if (e.target && (e.target.id === 'lot-qty' || e.target.id === 'lot-gianhap' || e.target.id === 'lot-phiship')) {
+        updateLotLiveCost();
+      }
+    });
+
+    $('lot-form-container').addEventListener('submit', function (e) {
+      if (!e.target || e.target.id !== 'lot-create-form') return;
+      e.preventDefault();
+      if (!isAdmin() || state.locks.createLot) return;
+
+      var lotDto = {
+        maSp: $('lot-masp').value,
+        idNguon: $('lot-idnguon').value,
+        soLuongNhap: Number($('lot-qty').value),
+        giaNhapDonVi: Number($('lot-gianhap').value),
+        phiShipThue: Number($('lot-phiship').value || 0),
+        ngayNhap: $('lot-ngaynhap').value,
+        ghiChu: $('lot-ghichu').value.trim()
+      };
+      if (!lotDto.maSp || !Number.isFinite(lotDto.soLuongNhap) || lotDto.soLuongNhap <= 0 || lotDto.giaNhapDonVi < 0 || lotDto.phiShipThue < 0) {
+        showToast('Dữ liệu lô nhập không hợp lệ.', 'error');
+        return;
+      }
+      var lotEpoch = state.sessionEpoch;
+      state.locks.createLot = true;
+      $('btn-submit-lot').disabled = true;
+      runApi('apiCreatePurchaseLot', state.token, lotDto)
+        .then(function () {
+          if (lotEpoch !== state.sessionEpoch) return;
+          showToast('Đã nhập lô hàng thành công.', 'success');
+          return loadBootstrapData();
+        })
+        .catch(function (err) {
+          if (lotEpoch !== state.sessionEpoch) return;
+          handleApiError(err, 'Không thể tạo lô nhập.');
+        })
+        .then(function () {
+          if (lotEpoch !== state.sessionEpoch) return;
+          state.locks.createLot = false;
+          if ($('btn-submit-lot')) $('btn-submit-lot').disabled = false;
+        });
+    });
+
+    /* Supplier Form */
+    $('supplier-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (state.locks.saveSupplier) return;
+      var rawLink = $('sup-link').value.trim();
+      var safeLink = rawLink ? sanitizeHttpUrl(rawLink) : '';
+      if (rawLink && !safeLink) {
+        showToast('Link mua phải bắt đầu bằng http:// hoặc https://', 'error');
+        return;
+      }
+      var dto = {
+        ID_Nguon: $('sup-id').value.trim(),
+        MaSP: $('sup-masp').value,
+        TenShop_Xuong: $('sup-ten').value.trim(),
+        LinkMua: safeLink,
+        GiaThamKhao: Number($('sup-gia').value) || 0,
+        GhiChu: $('sup-ghichu').value.trim()
+      };
+      if (!dto.MaSP || !dto.TenShop_Xuong) {
+        showToast('Vui lòng chọn sản phẩm và nhập tên shop/xưởng.', 'error');
+        return;
+      }
+      var supEpoch = state.sessionEpoch;
+      state.locks.saveSupplier = true;
+      $('btn-save-supplier').disabled = true;
+      runApi('apiSaveSupplier', state.token, dto)
+        .then(function () {
+          if (supEpoch !== state.sessionEpoch) return;
+          $('supplier-form').reset();
+          $('sup-id').value = '';
+          showToast('Đã lưu nguồn nhập hàng.', 'success');
+          return loadBootstrapData();
+        })
+        .catch(function (err) {
+          if (supEpoch !== state.sessionEpoch) return;
+          handleApiError(err, 'Không thể lưu nguồn nhập.');
+        })
+        .then(function () {
+          if (supEpoch !== state.sessionEpoch) return;
+          state.locks.saveSupplier = false;
+          $('btn-save-supplier').disabled = false;
+        });
+    });
+
+    /* Sales Order Live Inputs & Submit */
+    $('sale-masp').addEventListener('change', syncSelectedSaleProduct);
+    $('sale-soluong').addEventListener('input', updateSalesLivePreview);
+    $('sale-giaban').addEventListener('input', updateSalesLivePreview);
+    $('sale-giamgia').addEventListener('input', updateSalesLivePreview);
+
+    $('order-search').addEventListener('input', function () {
+      state.filters.orderQuery = this.value;
+      renderSalesModule();
+    });
+    $('order-filter-status').addEventListener('change', function () {
+      state.filters.orderStatus = this.value;
+      renderSalesModule();
+    });
+
+    $('sales-order-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (state.locks.createOrder) return;
+      var prod = getSelectedSaleProduct();
+      var maKh = $('sale-makh').value;
+      var qty = Number($('sale-soluong').value);
+      var price = Number($('sale-giaban').value);
+      var discount = Number($('sale-giamgia').value || 0);
+      var ghiChu = $('sale-ghichu').value.trim();
+
+      if (!maKh || !prod || !Number.isFinite(qty) || qty <= 0 || qty > prod.TonKho) {
+        updateSalesLivePreview();
+        showToast('Kiểm tra lại khách hàng, số lượng và tồn kho.', 'error');
+        return;
+      }
+
+      state.locks.createOrder = true;
+      $('btn-submit-order').disabled = true;
+      var orderDto = {
+        maKh: maKh,
+        maKH: maKh,
+        maSP: prod.MaSP,
+        soLuong: qty,
+        giaBanThucTe: price,
+        giamGiaPhiSan: discount,
+        ghiChu: ghiChu,
+        items: [{
+          maSP: prod.MaSP,
+          soLuong: qty,
+          giaBanThucTe: price,
+          giamGiaPhiSan: discount
+        }]
+      };
+
+      var orderEpoch = state.sessionEpoch;
+      runApi('apiCreateSalesOrder', state.token, orderDto)
+        .then(function () {
+          if (orderEpoch !== state.sessionEpoch) return;
+          $('sale-soluong').value = '1';
+          $('sale-giamgia').value = '0';
+          $('sale-ghichu').value = '';
+          showToast('Đã tạo đơn bán & cập nhật tồn kho.', 'success');
+          return loadBootstrapData();
+        })
+        .catch(function (err) {
+          if (orderEpoch !== state.sessionEpoch) return;
+          handleApiError(err, 'Không thể tạo đơn bán.');
+        })
+        .then(function () {
+          if (orderEpoch !== state.sessionEpoch) return;
+          state.locks.createOrder = false;
+          updateSalesLivePreview();
+        });
+    });
+
+    /* Customers Filter & Form */
+    $('customer-search').addEventListener('input', function () {
+      state.filters.customerQuery = this.value;
+      renderCustomersModule();
+    });
+    $('customer-filter-group').addEventListener('change', function () {
+      state.filters.customerGroup = this.value;
+      renderCustomersModule();
+    });
+
+    $('customer-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (state.locks.saveCustomer) return;
+      var quickMode = $('cust-quick-mode').value === 'true';
+      var dto = {
+        MaKH: $('cust-makh').value.trim(),
+        TenKH: $('cust-tenkh').value.trim(),
+        SoDienThoai: normalizePhone($('cust-sdt').value),
+        NhomKH: $('cust-nhom').value || 'Lẻ',
+        GhiChu: $('cust-ghichu').value.trim()
+      };
+      if (!dto.TenKH || !dto.SoDienThoai) {
+        showToast('Vui lòng nhập tên và số điện thoại khách hàng.', 'error');
+        return;
+      }
+      var custEpoch = state.sessionEpoch;
+      state.locks.saveCustomer = true;
+      $('btn-save-customer').disabled = true;
+      runApi('apiSaveCustomer', state.token, dto)
+        .then(function (res) {
+          if (custEpoch !== state.sessionEpoch) return;
+          var saved = res && res.data ? normalizeCustomer(res.data.customer || res.data) : null;
+          closeModal('modal-customer');
+          showToast('Đã lưu thông tin khách hàng.', 'success');
+          return loadBootstrapData().then(function (bootRes) {
+            if (custEpoch === state.sessionEpoch && bootRes && bootRes.applied && quickMode && saved && saved.MaKH && $('sale-makh')) {
+              $('sale-makh').value = saved.MaKH;
+            }
+          });
+        })
+        .catch(function (err) {
+          if (custEpoch !== state.sessionEpoch) return;
+          handleApiError(err, 'Không thể lưu khách hàng.');
+        })
+        .then(function () {
+          if (custEpoch !== state.sessionEpoch) return;
+          state.locks.saveCustomer = false;
+          $('btn-save-customer').disabled = false;
+        });
+    });
+
+    /* Admin User Form */
+    $('user-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (!isAdmin() || state.locks.manageUsers) return;
+      var email = $('user-email').value.trim().toLowerCase();
+      var hoTen = $('user-hoten').value.trim();
+      var vaiTro = $('user-vaitro').value || 'NhanVien';
+      var pin = $('user-pin').value.trim();
+      var trangThai = $('user-trangthai').value || 'Active';
+      if (!email || !hoTen) {
+        showToast('Vui lòng nhập Email và Họ tên.', 'error');
+        return;
+      }
+      var existing = state.users.find(function (u) {
+        return String(u.email || '').trim().toLowerCase() === email;
+      });
+      var action = existing ? 'update' : 'create';
+      if (action === 'create' && !pin) {
+        showToast('Nhân sự mới cần có mã PIN.', 'error');
+        return;
+      }
+      var userEpoch = state.sessionEpoch;
+      state.locks.manageUsers = true;
+      $('btn-save-user').disabled = true;
+      runApi('apiManageUsers', state.token, action, {
+        email: email,
+        hoTen: hoTen,
+        vaiTro: vaiTro,
+        pin: pin,
+        trangThai: trangThai
+      })
+        .then(function () {
+          if (userEpoch !== state.sessionEpoch || !isAdmin()) return;
+          $('user-form').reset();
+          showToast('Đã lưu thông tin nhân sự.', 'success');
+          openUsersModal();
+        })
+        .catch(function (err) {
+          if (userEpoch !== state.sessionEpoch) return;
+          handleApiError(err, 'Không thể lưu nhân sự.');
+        })
+        .then(function () {
+          if (userEpoch !== state.sessionEpoch) return;
+          state.locks.manageUsers = false;
+          $('btn-save-user').disabled = false;
+        });
+    });
+  }
+
+  function initApp() {
+    bindUiEvents();
+    setupKeyboardNavHandling();
+    state.token = getSavedToken();
+    var initEpoch = state.sessionEpoch;
+
+    runApi('apiGetSessionInfo', state.token)
+      .then(function (res) {
+        if (initEpoch !== state.sessionEpoch) {
+          return;
+        }
+        var d = (res && res.data) || {};
+        state.authMode = d.authMode || 'PIN';
+        if (d.authenticated && d.user) {
+          state.sessionEpoch += 1;
+          initEpoch = state.sessionEpoch;
+          state.user = normalizeUser(d.user);
+          return loadBootstrapData();
+        }
+        clearClientSession();
+        showLoginGate('');
+      })
+      .catch(function () {
+        if (initEpoch !== state.sessionEpoch) {
+          return;
+        }
+        clearClientSession();
+        showLoginGate('');
+      });
+  }
+
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initApp);
+    } else {
+      initApp();
+    }
+  }
+</script>

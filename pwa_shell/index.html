@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Mini-ERP">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#0f172a">
+  <title>Mini-ERP Thời Trang</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #0f172a;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .shell-loader {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      color: #f8fafc;
+      background: #0f172a;
+      z-index: 10;
+      transition: opacity 0.25s ease;
+    }
+    .shell-loader.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .spinner {
+      width: 36px;
+      height: 36px;
+      border: 3px solid rgba(255, 255, 255, 0.2);
+      border-top-color: #f43f5e;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    .fallback-link {
+      margin-top: 8px;
+      font-size: 13px;
+      color: #94a3b8;
+    }
+    .fallback-link a {
+      color: #fb7185;
+      text-decoration: underline;
+    }
+    iframe#gas-frame {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      height: 100dvh;
+      border: 0;
+      background: #ffffff;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body>
+  <div id="shell-loader" class="shell-loader">
+    <div class="spinner" aria-hidden="true"></div>
+    <div>Đang kết nối Mini-ERP Thời Trang...</div>
+    <div id="fallback-box" class="fallback-link" style="display: none;">
+      Nếu trang tải chậm, <a id="direct-link" href="#" rel="noopener noreferrer">bấm vào đây để mở trực tiếp</a>.
+    </div>
+  </div>
+
+  <!--
+    Thay GAS_EXEC_URL bên dưới nếu bạn deploy sang một Apps Script Deployment mới.
+    Lưu ý: Luôn dùng URL sạch dạng https://script.google.com/macros/s/<ID>/exec (KHÔNG có /u/0/, /u/2/).
+  -->
+  <iframe
+    id="gas-frame"
+    title="Mini-ERP Thời Trang"
+    src="https://script.google.com/macros/s/AKfycbzp3YwC4vEj6r_n6JqhlkrG-BveRzTE--IbGLs9QihnrnflN54C7G6dv3dXkreqBbCvpw/exec"
+    allow="camera *; microphone *; clipboard-read; clipboard-write"
+    referrerpolicy="no-referrer-when-downgrade"
+  ></iframe>
+
+  <script>
+    (function () {
+      var frame = document.getElementById('gas-frame');
+      var loader = document.getElementById('shell-loader');
+      var fallbackBox = document.getElementById('fallback-box');
+      var directLink = document.getElementById('direct-link');
+      if (directLink && frame) {
+        directLink.href = frame.src;
+      }
+      var timer = setTimeout(function () {
+        if (fallbackBox) fallbackBox.style.display = 'block';
+      }, 6000);
+      if (frame) {
+        frame.addEventListener('load', function () {
+          clearTimeout(timer);
+          if (loader) loader.classList.add('hidden');
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

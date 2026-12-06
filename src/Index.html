@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <title>Mini-ERP Thời Trang Serverless</title>
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Boot Splash -->
+  <div id="boot-loading" class="boot-loading">
+    <div class="boot-card" style="text-align: center;">
+      <div class="boot-spinner" aria-hidden="true"></div>
+      <div style="font-weight: 700; font-size: 16px;">Đang khởi động Mini-ERP Thời Trang...</div>
+      <div style="color: var(--text-muted); font-size: 13px; margin-top: 6px;">Đang kiểm tra phiên đăng nhập</div>
+    </div>
+  </div>
+
+  <!-- Login / Session Gate -->
+  <section id="login-gate" class="login-gate hidden" aria-label="Đăng nhập hệ thống">
+    <div class="login-card">
+      <h1 class="login-title">Mini-ERP Thời Trang</h1>
+      <p class="login-sub">Đăng nhập bằng Email &amp; mã PIN nội bộ cửa hàng</p>
+      <form id="login-form" novalidate>
+        <div class="form-field">
+          <label for="login-email">Email nhân sự</label>
+          <input id="login-email" type="email" autocomplete="username" placeholder="nhanvien@cuahang.vn" required>
+        </div>
+        <div class="form-field">
+          <label for="login-pin">Mã PIN</label>
+          <div class="pin-input-wrap">
+            <input id="login-pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="Nhập mã PIN" required>
+            <button id="btn-toggle-pin" type="button" class="btn btn-secondary" data-action="toggle-pin" aria-label="Hiện hoặc ẩn mã PIN">Hiện</button>
+          </div>
+        </div>
+        <div id="login-error" class="alert-box alert-error hidden" role="alert"></div>
+        <div class="form-actions" style="flex-direction: column; align-items: stretch;">
+          <button id="btn-login-submit" type="submit" class="btn btn-primary">Đăng nhập</button>
+          <button type="button" class="btn btn-secondary" data-action="open-install-guide">📲 Hướng dẫn cài đặt lên điện thoại (iOS &amp; Android)</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main Rigid App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="app-header">
+      <div class="header-top">
+        <div class="header-brand">
+          <span class="brand-title">Mini-ERP Thời Trang</span>
+          <span id="header-user-name" style="font-size: 13px; color: var(--text-muted);"></span>
+          <span id="header-role-badge" class="badge badge-staff">NhanVien</span>
+        </div>
+        <div class="header-actions">
+          <button id="btn-open-install" type="button" class="btn btn-sm btn-secondary" data-action="open-install-guide">📲 Cài đặt</button>
+          <button id="btn-refresh-all" type="button" class="btn btn-sm btn-secondary" data-action="refresh-all">↻ Làm mới</button>
+          <button id="btn-logout" type="button" class="btn btn-sm btn-danger" data-action="logout">Đăng xuất</button>
+        </div>
+      </div>
+      <nav class="desktop-nav" aria-label="Điều hướng máy tính">
+        <button type="button" class="tab-btn active" data-action="switch-tab" data-tab="dashboard">📊 Tổng quan</button>
+        <button type="button" class="tab-btn" data-action="switch-tab" data-tab="products">👗 Sản phẩm &amp; Ảnh</button>
+        <button type="button" class="tab-btn" data-action="switch-tab" data-tab="lots">📦 Nhập lô &amp; Nguồn</button>
+        <button type="button" class="tab-btn" data-action="switch-tab" data-tab="sales">🧾 Bán hàng &amp; Xuất kho</button>
+        <button type="button" class="tab-btn" data-action="switch-tab" data-tab="customers">👥 Khách hàng</button>
+      </nav>
+    </header>
+
+    <main id="app-main" class="app-main">
+      <!-- Module 1: Dashboard (Tổng quan) -->
+      <section id="tab-dashboard" class="tab-panel active" aria-label="Tổng quan">
+        <div class="section-header">
+          <h2 class="section-title">Tổng quan kinh doanh</h2>
+          <div class="pill-group" role="group" aria-label="Bộ lọc thời gian">
+            <button type="button" class="pill-btn" data-action="set-dashboard-period" data-period="today">Hôm nay</button>
+            <button type="button" class="pill-btn active" data-action="set-dashboard-period" data-period="month">Tháng này</button>
+            <button type="button" class="pill-btn" data-action="set-dashboard-period" data-period="all">Tất cả</button>
+          </div>
+        </div>
+
+        <div id="dashboard-kpis" class="kpi-grid"></div>
+        <div id="dashboard-admin-actions"></div>
+
+        <div class="card">
+          <h3 class="card-title">Cảnh báo sắp hết hàng (Tồn kho &le; Tồn tối thiểu)</h3>
+          <div id="dashboard-low-stock"></div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">Sản phẩm bán chạy</h3>
+          <div id="dashboard-top-products"></div>
+        </div>
+      </section>
+
+      <!-- Module 2: Products & Gallery (Sản phẩm & Thư viện ảnh) -->
+      <section id="tab-products" class="tab-panel" aria-label="Sản phẩm và thư viện ảnh">
+        <div class="section-header">
+          <h2 class="section-title">Sản phẩm &amp; Thư viện ảnh</h2>
+          <button type="button" class="btn btn-primary" data-action="open-product-create">+ Thêm sản phẩm</button>
+        </div>
+
+        <div class="card">
+          <div class="toolbar">
+            <input id="product-search" type="search" placeholder="Tìm Mã SP, Tên SP, Màu/Size...">
+            <select id="product-filter-category" aria-label="Lọc danh mục">
+              <option value="ALL">Tất cả danh mục</option>
+            </select>
+            <select id="product-filter-status" aria-label="Lọc trạng thái">
+              <option value="ALL">Tất cả trạng thái</option>
+              <option value="DangBan">Đang bán</option>
+              <option value="NgungBan">Ngừng bán</option>
+            </select>
+            <label class="check-label">
+              <input id="product-filter-lowstock" type="checkbox">
+              <span>Chỉ hàng sắp hết</span>
+            </label>
+          </div>
+
+          <div class="table-scroll">
+            <table id="products-table" class="data-table data-table-to-cards">
+              <thead id="products-thead"></thead>
+              <tbody id="products-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Module 3: Purchase Lots & Suppliers (Nhập lô & Nguồn hàng) -->
+      <section id="tab-lots" class="tab-panel" aria-label="Nhập lô và nguồn hàng">
+        <div class="section-header">
+          <h2 class="section-title">Nhập lô &amp; Nguồn hàng</h2>
+          <div class="pill-group" role="group" aria-label="Phân mục nhập hàng">
+            <button type="button" class="pill-btn active" data-action="set-lot-subtab" data-subtab="import">Nhập lô hàng</button>
+            <button type="button" class="pill-btn" data-action="set-lot-subtab" data-subtab="suppliers">Nguồn nhập (Link xưởng/shop)</button>
+          </div>
+        </div>
+
+        <div id="lots-import-panel">
+          <div id="lot-form-container" class="card"></div>
+
+          <div class="card">
+            <div class="section-header" style="margin-bottom: 10px;">
+              <h3 class="card-title" style="margin: 0;">Lịch sử lô nhập</h3>
+              <div style="min-width: 220px;">
+                <select id="lot-filter-masp" aria-label="Lọc lô theo sản phẩm">
+                  <option value="ALL">Tất cả sản phẩm</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table id="lots-table" class="data-table data-table-to-cards">
+                <thead id="lots-thead"></thead>
+                <tbody id="lots-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="lots-suppliers-panel" class="hidden">
+          <div class="card">
+            <h3 class="card-title">Thêm / Sửa nguồn nhập hàng</h3>
+            <form id="supplier-form">
+              <input id="sup-id" type="hidden">
+              <div class="form-grid">
+                <div class="form-field">
+                  <label for="sup-masp">Sản phẩm (MaSP)</label>
+                  <select id="sup-masp" required></select>
+                </div>
+                <div class="form-field">
+                  <label for="sup-ten">Tên shop / Xưởng gia công</label>
+                  <input id="sup-ten" type="text" placeholder="VD: Xưởng May An Đông" required>
+                </div>
+                <div class="form-field">
+                  <label for="sup-link">Link mua hàng (http:// hoặc https://)</label>
+                  <input id="sup-link" type="url" placeholder="https://detail.1688.com/...">
+                </div>
+                <div class="form-field">
+                  <label for="sup-gia">Giá tham khảo (VNĐ)</label>
+                  <input id="sup-gia" type="number" min="0" step="1000" value="0">
+                </div>
+              </div>
+              <div class="form-field">
+                <label for="sup-ghichu">Ghi chú chất vải / điều kiện</label>
+                <input id="sup-ghichu" type="text" placeholder="Tối thiểu 10 cái, giao 3 ngày...">
+              </div>
+              <div class="form-actions">
+                <button id="btn-save-supplier" type="submit" class="btn btn-primary">Lưu nguồn nhập</button>
+                <button type="button" class="btn btn-secondary" data-action="reset-supplier-form">Làm mới form</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Danh sách nguồn nhập</h3>
+            <div class="table-scroll">
+              <table id="suppliers-table" class="data-table data-table-to-cards">
+                <thead>
+                  <tr>
+                    <th>Mã nguồn</th>
+                    <th>Mã SP</th>
+                    <th>Shop / Xưởng</th>
+                    <th>Link mua</th>
+                    <th class="num">Giá tham khảo</th>
+                    <th>Ghi chú</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="suppliers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Module 4: Sales Order & Stock Out (Bán hàng & Xuất kho) -->
+      <section id="tab-sales" class="tab-panel" aria-label="Bán hàng và xuất kho">
+        <div class="section-header">
+          <h2 class="section-title">Lên đơn bán &amp; Xuất kho</h2>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">Tạo đơn bán mới</h3>
+          <form id="sales-order-form">
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="sale-makh">Khách hàng</label>
+                <div style="display: flex; gap: 8px; align-items: stretch;">
+                  <select id="sale-makh" style="min-width: 0; flex: 1 1 auto;" required></select>
+                  <button type="button" class="btn btn-secondary" data-action="open-customer-quick">+ Khách mới</button>
+                </div>
+              </div>
+              <div class="form-field">
+                <label for="sale-masp">Sản phẩm / Biến thể</label>
+                <select id="sale-masp" required></select>
+                <div id="sales-stock-badge" style="font-size: 13px; color: var(--text-muted); margin-top: 2px;"></div>
+              </div>
+              <div class="form-field">
+                <label for="sale-soluong">Số lượng bán</label>
+                <input id="sale-soluong" type="number" min="1" step="1" value="1" required>
+              </div>
+              <div class="form-field">
+                <label for="sale-giaban">Giá bán thực tế / SP (VNĐ)</label>
+                <input id="sale-giaban" type="number" min="0" step="1000" value="0" required>
+              </div>
+              <div class="form-field">
+                <label for="sale-giamgia">Giảm giá / Phí sàn trên 1 SP (VNĐ)</label>
+                <input id="sale-giamgia" type="number" min="0" step="1000" value="0">
+              </div>
+              <div class="form-field">
+                <label for="sale-ghichu">Ghi chú đơn hàng</label>
+                <input id="sale-ghichu" type="text" placeholder="Khách đặt Shopee / Giao nhanh...">
+              </div>
+            </div>
+
+            <div id="sales-stock-error" class="alert-box alert-error hidden" role="alert"></div>
+            <div id="sales-live-preview" class="preview-box"></div>
+
+            <div class="form-actions">
+              <button id="btn-submit-order" type="submit" class="btn btn-primary">Xác nhận xuất đơn</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="section-header" style="margin-bottom: 10px;">
+            <h3 class="card-title" style="margin: 0;">Danh sách đơn bán</h3>
+          </div>
+          <div class="toolbar">
+            <input id="order-search" type="search" placeholder="Tìm Mã đơn, Tên khách, Mã SP...">
+            <select id="order-filter-status" aria-label="Lọc trạng thái đơn">
+              <option value="ALL">Tất cả trạng thái</option>
+              <option value="HoanThanh">Hoàn thành</option>
+              <option value="DaHuy">Đã hủy</option>
+            </select>
+          </div>
+          <div class="table-scroll">
+            <table id="orders-table" class="data-table data-table-to-cards">
+              <thead id="orders-thead"></thead>
+              <tbody id="orders-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Module 5: Customers (Khách hàng) -->
+      <section id="tab-customers" class="tab-panel" aria-label="Khách hàng">
+        <div class="section-header">
+          <h2 class="section-title">Danh bạ &amp; Phân nhóm khách hàng</h2>
+          <button type="button" class="btn btn-primary" data-action="open-customer-create">+ Thêm khách hàng</button>
+        </div>
+
+        <div class="card">
+          <div class="toolbar">
+            <input id="customer-search" type="search" placeholder="Tìm tên khách, mã KH, số điện thoại...">
+            <select id="customer-filter-group" aria-label="Lọc phân nhóm khách hàng">
+              <option value="ALL">Tất cả nhóm (Lẻ / Sỉ / VIP)</option>
+              <option value="Lẻ">Khách Lẻ</option>
+              <option value="Sỉ">Khách Sỉ</option>
+              <option value="VIP">Khách VIP</option>
+            </select>
+          </div>
+
+          <div class="table-scroll">
+            <table id="customers-table" class="data-table data-table-to-cards">
+              <thead>
+                <tr>
+                  <th>Mã KH</th>
+                  <th>Tên khách hàng</th>
+                  <th>Số điện thoại</th>
+                  <th>Nhóm</th>
+                  <th class="num">Số đơn</th>
+                  <th class="num">Tổng chi tiêu</th>
+                  <th>Ghi chú</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="customers-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Mobile Fixed Bottom Navigation Bar (<= 768px) -->
+    <nav id="bottom-nav" class="bottom-nav" aria-label="Điều hướng di động">
+      <button type="button" class="nav-item active" data-action="switch-tab" data-tab="dashboard">
+        <span>📊</span>
+        <span>Tổng quan</span>
+      </button>
+      <button type="button" class="nav-item" data-action="switch-tab" data-tab="products">
+        <span>👗</span>
+        <span>Sản phẩm</span>
+      </button>
+      <button type="button" class="nav-item" data-action="switch-tab" data-tab="lots">
+        <span>📦</span>
+        <span>Nhập lô</span>
+      </button>
+      <button type="button" class="nav-item" data-action="switch-tab" data-tab="sales">
+        <span>🧾</span>
+        <span>Lên đơn</span>
+      </button>
+      <button type="button" class="nav-item" data-action="switch-tab" data-tab="customers">
+        <span>👥</span>
+        <span>Khách hàng</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Modal: Product Create / Edit / Duplicate SKU -->
+  <div id="modal-product" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-product-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-product-title" class="modal-title">Thêm sản phẩm</h3>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="close-modal" data-modal="modal-product" aria-label="Đóng">✕</button>
+      </div>
+      <form id="product-form">
+        <input id="prod-is-update" type="hidden" value="false">
+        <input id="prod-anhdaidien" type="hidden" value="">
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="prod-masp">Mã sản phẩm / SKU</label>
+            <input id="prod-masp" type="text" placeholder="VD: VAY01-DO-S" required>
+          </div>
+          <div class="form-field">
+            <label for="prod-tensp">Tên sản phẩm</label>
+            <input id="prod-tensp" type="text" placeholder="Váy hoa nhí cổ vuông" required>
+          </div>
+          <div class="form-field">
+            <label for="prod-danhmuc">Danh mục</label>
+            <input id="prod-danhmuc" type="text" placeholder="Váy / Áo / Quần..." required>
+          </div>
+          <div class="form-field">
+            <label for="prod-mausize">Màu sắc / Size</label>
+            <input id="prod-mausize" type="text" placeholder="VD: Đỏ / S">
+          </div>
+          <div class="form-field">
+            <label for="prod-giaban">Giá bán niêm yết (VNĐ)</label>
+            <input id="prod-giaban" type="number" min="0" step="1000" value="0" required>
+          </div>
+          <div class="form-field">
+            <label for="prod-tontoithieu">Tồn tối thiểu cảnh báo</label>
+            <input id="prod-tontoithieu" type="number" min="0" step="1" value="5" required>
+          </div>
+          <div class="form-field">
+            <label for="prod-trangthai">Trạng thái</label>
+            <select id="prod-trangthai">
+              <option value="DangBan">Đang bán</option>
+              <option value="NgungBan">Ngừng bán</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button id="btn-save-product" type="submit" class="btn btn-primary">Lưu sản phẩm</button>
+          <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="modal-product">Hủy</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Product Image Gallery & Compression Upload -->
+  <div id="modal-gallery" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gallery-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="gallery-title" class="modal-title">Thư viện ảnh sản phẩm</h3>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="close-modal" data-modal="modal-gallery" aria-label="Đóng">✕</button>
+      </div>
+      <form id="gallery-upload-form">
+        <input id="gallery-masp" type="hidden">
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="gallery-file-input">Chọn ảnh từ thiết bị (tự nén tối đa 1000px)</label>
+            <input id="gallery-file-input" type="file" accept="image/*" multiple>
+          </div>
+          <div class="form-field">
+            <label for="gallery-loaianh">Loại ảnh</label>
+            <select id="gallery-loaianh">
+              <option value="AnhMau">Ảnh mẫu mặc</option>
+              <option value="ChatVai">Chi tiết chất vải</option>
+              <option value="BangSize">Bảng thông số size</option>
+              <option value="Khac">Ảnh khác</option>
+            </select>
+          </div>
+        </div>
+        <label class="check-label">
+          <input id="gallery-set-primary" type="checkbox" checked>
+          <span>Đặt ảnh đầu tiên làm ảnh đại diện sản phẩm</span>
+        </label>
+        <div id="gallery-upload-status" class="alert-box alert-info hidden"></div>
+        <div class="form-actions">
+          <button id="btn-upload-images" type="submit" class="btn btn-primary">Nén &amp; Tải ảnh lên Drive</button>
+        </div>
+      </form>
+      <div id="gallery-grid" class="gallery-grid"></div>
+    </div>
+  </div>
+
+  <!-- Modal: Customer Create / Edit -->
+  <div id="modal-customer" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-customer-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-customer-title" class="modal-title">Thêm khách hàng</h3>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="close-modal" data-modal="modal-customer" aria-label="Đóng">✕</button>
+      </div>
+      <form id="customer-form">
+        <input id="cust-makh" type="hidden">
+        <input id="cust-quick-mode" type="hidden" value="false">
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="cust-tenkh">Tên khách hàng</label>
+            <input id="cust-tenkh" type="text" placeholder="Nguyễn Thị Lan" required>
+          </div>
+          <div class="form-field">
+            <label for="cust-sdt">Số điện thoại (tự giữ số 0 đầu)</label>
+            <input id="cust-sdt" type="tel" inputmode="tel" placeholder="0901234567" required>
+          </div>
+          <div class="form-field">
+            <label for="cust-nhom">Nhóm khách hàng</label>
+            <select id="cust-nhom">
+              <option value="Lẻ">Khách Lẻ</option>
+              <option value="Sỉ">Khách Sỉ</option>
+              <option value="VIP">Khách VIP</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-field">
+          <label for="cust-ghichu">Ghi chú địa chỉ / số đo</label>
+          <input id="cust-ghichu" type="text" placeholder="Size M, hay đặt màu pastel...">
+        </div>
+        <div class="form-actions">
+          <button id="btn-save-customer" type="submit" class="btn btn-primary">Lưu khách hàng</button>
+          <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="modal-customer">Hủy</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Admin User Management (PhanQuyen) -->
+  <div id="modal-users" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-users-title">
+    <div class="modal-card" style="max-width: 720px;">
+      <div class="modal-header">
+        <h3 id="modal-users-title" class="modal-title">Quản lý nhân sự &amp; Phân quyền (PhanQuyen)</h3>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="close-modal" data-modal="modal-users" aria-label="Đóng">✕</button>
+      </div>
+      <form id="user-form">
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="user-email">Email nhân sự</label>
+            <input id="user-email" type="email" placeholder="staff@cuahang.vn" required>
+          </div>
+          <div class="form-field">
+            <label for="user-hoten">Họ và tên</label>
+            <input id="user-hoten" type="text" placeholder="Trần Minh Anh" required>
+          </div>
+          <div class="form-field">
+            <label for="user-vaitro">Vai trò</label>
+            <select id="user-vaitro">
+              <option value="NhanVien">NhanVien (Ẩn giá vốn &amp; lợi nhuận)</option>
+              <option value="Admin">Admin (Toàn quyền)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="user-pin">Mã PIN đăng nhập (để trống nếu giữ nguyên khi sửa)</label>
+            <input id="user-pin" type="password" inputmode="numeric" placeholder="VD: 123456">
+          </div>
+          <div class="form-field">
+            <label for="user-trangthai">Trạng thái</label>
+            <select id="user-trangthai">
+              <option value="Active">Hoạt động (Active)</option>
+              <option value="Locked">Khóa (Locked)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button id="btn-save-user" type="submit" class="btn btn-primary">Lưu nhân sự</button>
+        </div>
+      </form>
+      <div class="table-scroll" style="margin-top: 14px;">
+        <table class="data-table data-table-to-cards">
+          <thead>
+            <tr>
+              <th>Email</th>
+              <th>Họ tên</th>
+              <th>Vai trò</th>
+              <th>Trạng thái</th>
+              <th>Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="users-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Mobile Install Guide (iOS Safari + Android Chrome + Samsung Internet) -->
+  <div id="modal-install-guide" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="install-guide-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="install-guide-title" class="modal-title">Hướng dẫn cài đặt lên điện thoại (iOS &amp; Android)</h3>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="close-modal" data-modal="modal-install-guide" aria-label="Đóng">✕</button>
+      </div>
+
+      <div class="install-step-card">
+        <h4>1. iPhone / iPad (iOS Safari)</h4>
+        <ol>
+          <li>Mở đúng đường dẫn Web App <code>/exec</code> bằng trình duyệt <strong>Safari</strong> (không mở trong trình duyệt nhúng của Zalo/Messenger).</li>
+          <li>Chạm vào biểu tượng <strong>Chia sẻ (Share)</strong> hình ô vuông có mũi tên hướng lên ở thanh dưới cùng (hoặc góc trên phải trên iPad).</li>
+          <li>Cuộn xuống chọn <strong>"Thêm vào MH chính" (Add to Home Screen)</strong>.</li>
+          <li>Đặt tên gọn (VD: <em>Mini-ERP</em>) rồi bấm <strong>"Thêm" (Add)</strong>. Biểu tượng sẽ xuất hiện ngay trên màn hình chính.</li>
+        </ol>
+      </div>
+
+      <div class="install-step-card">
+        <h4>2. Điện thoại Android (Google Chrome)</h4>
+        <ol>
+          <li>Mở đường dẫn <code>/exec</code> bằng trình duyệt <strong>Google Chrome</strong>.</li>
+          <li>Chạm vào biểu tượng <strong>Menu (⋮)</strong> ở góc trên bên phải.</li>
+          <li>Chọn <strong>"Thêm vào màn hình chính"</strong> (hoặc <strong>"Cài đặt ứng dụng"</strong> nếu hiển thị).</li>
+          <li>Chọn <strong>"Thêm" / "Cài đặt"</strong> để tạo lối tắt mở toàn màn hình từ màn hình chính.</li>
+        </ol>
+      </div>
+
+      <div class="install-step-card">
+        <h4>3. Điện thoại Samsung (Samsung Internet)</h4>
+        <ol>
+          <li>Mở đường dẫn <code>/exec</code> bằng trình duyệt <strong>Samsung Internet</strong>.</li>
+          <li>Chạm vào nút <strong>Menu (≡)</strong> ở góc dưới bên phải.</li>
+          <li>Chọn <strong>"Thêm trang vào"</strong> &rarr; chọn <strong>"Màn hình chờ"</strong>.</li>
+          <li>Nhấn <strong>"Thêm"</strong> để hoàn tất ghim phím tắt ứng dụng.</li>
+        </ol>
+      </div>
+
+      <div class="alert-box alert-info" style="margin-bottom: 0;">
+        <strong>Lưu ý vận hành Web Shortcut <code>/exec</code> &amp; phiên Email + PIN:</strong><br>
+        &bull; Ứng dụng chạy trực tiếp trên kết nối HTTPS của Google Apps Script <code>/exec</code> dưới dạng <strong>Web Shortcut</strong> (phím tắt ứng dụng web), không cần cài qua App Store hay CH Play.<br>
+        &bull; Cơ chế đăng nhập <strong>Email + mã PIN</strong> lưu phiên tại thiết bị giúp mở từ Màn hình chính iOS/Android <strong>không bị vòng lặp đăng nhập Google OAuth</strong> và bảo vệ dữ liệu giá vốn/lợi nhuận theo đúng vai trò.
+      </div>
+    </div>
+  </div>
+
+  <?!= include('Scripts'); ?>
+</body>
+</html>
