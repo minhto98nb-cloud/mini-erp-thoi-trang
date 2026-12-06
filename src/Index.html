@@ -221,6 +221,21 @@
 
         <div class="card">
           <h3 class="card-title">Tạo đơn bán mới</h3>
+          <div id="sales-variant-picker" class="variant-picker-box">
+            <div class="variant-picker-head">
+              <span class="variant-picker-label">Chọn nhanh Mẫu &rarr; Màu &rarr; Size (TMĐT)</span>
+              <input id="sale-model-search" type="search" class="variant-search-input" placeholder="Tìm tên mẫu, mã SKU (VD: Váy hoa, VAY01)...">
+            </div>
+            <div id="sales-model-strip" class="model-strip" role="listbox" aria-label="Danh sách mẫu sản phẩm"></div>
+            <div id="sales-color-row" class="variant-attr-row hidden">
+              <span class="variant-attr-title">Màu sắc:</span>
+              <div id="sales-color-pills" class="variant-pills"></div>
+            </div>
+            <div id="sales-size-row" class="variant-attr-row hidden">
+              <span class="variant-attr-title">Kích cỡ (Size):</span>
+              <div id="sales-size-pills" class="variant-pills"></div>
+            </div>
+          </div>
           <form id="sales-order-form">
             <div class="form-grid">
               <div class="form-field">
@@ -374,6 +389,39 @@
             <label for="prod-mausize">Màu sắc / Size</label>
             <input id="prod-mausize" type="text" placeholder="VD: Đỏ / S">
           </div>
+          <div class="form-field" style="grid-column: 1 / -1;">
+            <div id="prod-variant-builder" class="variant-builder-box">
+              <div class="variant-attr-row">
+                <span class="variant-attr-title">Chọn nhanh Màu:</span>
+                <div class="variant-pills" data-builder-group="color">
+                  <button type="button" class="vp-pill" data-action="pick-prod-color" data-val="Đen">Đen</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-color" data-val="Trắng">Trắng</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-color" data-val="Be">Be</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-color" data-val="Đỏ">Đỏ</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-color" data-val="Hồng">Hồng</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-color" data-val="Xanh dương">Xanh dương</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-color" data-val="Nâu">Nâu</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-color" data-val="Xám">Xám</button>
+                </div>
+              </div>
+              <div class="variant-attr-row">
+                <span class="variant-attr-title">Chọn nhanh Size:</span>
+                <div class="variant-pills" data-builder-group="size">
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="XS">XS</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="S">S</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="M">M</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="L">L</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="XL">XL</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="XXL">XXL</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="Freesize">Freesize</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="27">27</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="28">28</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="29">29</button>
+                  <button type="button" class="vp-pill" data-action="pick-prod-size" data-val="30">30</button>
+                </div>
+              </div>
+            </div>
+          </div>
           <div class="form-field">
             <label for="prod-giaban">Giá bán niêm yết (VNĐ)</label>
             <input id="prod-giaban" type="number" min="0" step="1000" value="0" required>
@@ -426,6 +474,7 @@
           <input id="gallery-set-primary" type="checkbox" checked>
           <span>Đặt ảnh đầu tiên làm ảnh đại diện sản phẩm</span>
         </label>
+        <div id="gallery-previews" class="gallery-previews hidden"></div>
         <div id="gallery-upload-status" class="alert-box alert-info hidden"></div>
         <div class="form-actions">
           <button id="btn-upload-images" type="submit" class="btn btn-primary">Nén &amp; Tải ảnh lên Drive</button>
@@ -575,6 +624,27 @@
         &bull; Ứng dụng chạy trực tiếp trên kết nối HTTPS của Google Apps Script <code>/exec</code> dưới dạng <strong>Web Shortcut</strong> (phím tắt ứng dụng web), không cần cài qua App Store hay CH Play.<br>
         &bull; Cơ chế đăng nhập <strong>Email + mã PIN</strong> lưu phiên tại thiết bị giúp mở từ Màn hình chính iOS/Android <strong>không bị vòng lặp đăng nhập Google OAuth</strong> và bảo vệ dữ liệu giá vốn/lợi nhuận theo đúng vai trò.
       </div>
+    </div>
+  </div>
+
+  <!-- Modal: Sales Invoice / Receipt Preview & Print -->
+  <div id="modal-invoice" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="invoice-modal-title">
+    <div class="modal-card" style="max-width: 680px;">
+      <div class="modal-header no-print">
+        <h3 id="invoice-modal-title" class="modal-title">Hóa đơn bán hàng</h3>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="close-modal" data-modal="modal-invoice" aria-label="Đóng">✕</button>
+      </div>
+      <div class="no-print" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+        <div class="pill-group" role="group" aria-label="Khổ in hóa đơn">
+          <button type="button" class="pill-btn active" data-action="set-invoice-format" data-format="a5">Khổ A5 / A4</button>
+          <button type="button" class="pill-btn" data-action="set-invoice-format" data-format="k80">Bill nhiệt K80</button>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-secondary" data-action="copy-invoice-text">📋 Copy Bill (Zalo)</button>
+          <button type="button" class="btn btn-sm btn-primary" data-action="print-invoice">🖨️ In hóa đơn</button>
+        </div>
+      </div>
+      <div id="invoice-print-area" class="invoice-sheet format-a5"></div>
     </div>
   </div>
 
