@@ -4,7 +4,9 @@ on:
   push:
     branches: ["main"]
     paths:
+      - "src/**"
       - "pwa_shell/**"
+      - "scripts/build_pages.js"
       - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
 
@@ -26,6 +28,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build static SPA for GitHub Pages
+        run: node scripts/build_pages.js
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact

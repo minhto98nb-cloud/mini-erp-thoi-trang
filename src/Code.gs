@@ -528,6 +528,33 @@ function apiInitDatabase(token, options) {
   }
 }
 
+function erpGetPublicRpcMap() {
+  return {
+    apiGetSessionInfo: typeof apiGetSessionInfo === 'function' ? apiGetSessionInfo : null,
+    apiLogin: typeof apiLogin === 'function' ? apiLogin : null,
+    apiLogout: typeof apiLogout === 'function' ? apiLogout : null,
+    apiManageUsers: typeof apiManageUsers === 'function' ? apiManageUsers : null,
+    apiGetBootstrapData: typeof apiGetBootstrapData === 'function' ? apiGetBootstrapData : null,
+    apiGetDashboard: typeof apiGetDashboard === 'function' ? apiGetDashboard : null,
+    apiArchiveYear: typeof apiArchiveYear === 'function' ? apiArchiveYear : null,
+    apiSaveProduct: typeof apiSaveProduct === 'function' ? apiSaveProduct : null,
+    apiDeleteProduct: typeof apiDeleteProduct === 'function' ? apiDeleteProduct : null,
+    apiSaveSupplier: typeof apiSaveSupplier === 'function' ? apiSaveSupplier : null,
+    apiDeleteSupplier: typeof apiDeleteSupplier === 'function' ? apiDeleteSupplier : null,
+    apiGetProductImages: typeof apiGetProductImages === 'function' ? apiGetProductImages : null,
+    apiUploadProductImage: typeof apiUploadProductImage === 'function' ? apiUploadProductImage : null,
+    apiDeleteProductImage: typeof apiDeleteProductImage === 'function' ? apiDeleteProductImage : null,
+    apiGetImagesBatch: typeof apiGetImagesBatch === 'function' ? apiGetImagesBatch : null,
+    apiCreatePurchaseLot: typeof apiCreatePurchaseLot === 'function' ? apiCreatePurchaseLot : null,
+    apiListPurchaseLots: typeof apiListPurchaseLots === 'function' ? apiListPurchaseLots : null,
+    apiCreateSalesOrder: typeof apiCreateSalesOrder === 'function' ? apiCreateSalesOrder : null,
+    apiCancelSalesOrder: typeof apiCancelSalesOrder === 'function' ? apiCancelSalesOrder : null,
+    apiListSalesOrders: typeof apiListSalesOrders === 'function' ? apiListSalesOrders : null,
+    apiListCustomers: typeof apiListCustomers === 'function' ? apiListCustomers : null,
+    apiSaveCustomer: typeof apiSaveCustomer === 'function' ? apiSaveCustomer : null
+  };
+}
+
 function doPost(e) {
   var responseObj;
   try {
@@ -542,6 +569,19 @@ function doPost(e) {
       payload = JSON.parse(rawBody);
     } catch (parseErr) {
       responseObj = erpErr(ERP_ERROR_CODES.VALIDATION_ERROR, 'Dữ liệu JSON không hợp lệ');
+      return ContentService.createTextOutput(JSON.stringify(responseObj)).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    if (payload && typeof payload.rpc === 'string' && payload.rpc.trim()) {
+      var rpcName = payload.rpc.trim();
+      var rpcMap = erpGetPublicRpcMap();
+      var rpcFn = Object.prototype.hasOwnProperty.call(rpcMap, rpcName) ? rpcMap[rpcName] : null;
+      if (typeof rpcFn !== 'function') {
+        responseObj = erpErr(ERP_ERROR_CODES.FORBIDDEN, 'RPC không được phép: ' + rpcName);
+        return ContentService.createTextOutput(JSON.stringify(responseObj)).setMimeType(ContentService.MimeType.JSON);
+      }
+      var rpcArgs = Array.isArray(payload.args) ? payload.args : [];
+      responseObj = rpcFn.apply(null, rpcArgs);
       return ContentService.createTextOutput(JSON.stringify(responseObj)).setMimeType(ContentService.MimeType.JSON);
     }
 

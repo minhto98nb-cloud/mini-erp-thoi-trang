@@ -635,32 +635,78 @@
      GAS API Promise Wrapper & Session Helpers
      ========================================================= */
 
+  function getGasApiUrl() {
+    var raw = '';
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        raw = window.localStorage.getItem('erp_gas_api_url') || '';
+      }
+    } catch (e1) {}
+    if (!raw && typeof window !== 'undefined' && window.ERP_GAS_API_URL) {
+      raw = String(window.ERP_GAS_API_URL || '');
+    }
+    return String(raw || '').trim().replace(/\/macros\/u\/\d+\/s\//, '/macros/s/');
+  }
+
   function runApi(fnName) {
     var args = Array.prototype.slice.call(arguments, 1);
     return new Promise(function (resolve, reject) {
-      if (typeof google === 'undefined' || !google.script || !google.script.run) {
-        reject(new Error('Không tìm thấy môi trường Google Apps Script'));
+      if (typeof google !== 'undefined' && google.script && google.script.run) {
+        var runner = google.script.run
+          .withSuccessHandler(function (res) {
+            if (res && res.ok === false) {
+              var err = new Error(res.message || 'Yêu cầu thất bại');
+              err.code = res.code || 'API_ERROR';
+              err.response = res;
+              reject(err);
+              return;
+            }
+            resolve(res);
+          })
+          .withFailureHandler(function (err) {
+            reject(err instanceof Error ? err : new Error(String(err && err.message ? err.message : err || 'Lỗi kết nối máy chủ')));
+          });
+        if (typeof runner[fnName] !== 'function') {
+          reject(new Error('Hàm backend không tồn tại: ' + fnName));
+          return;
+        }
+        runner[fnName].apply(runner, args);
         return;
       }
-      var runner = google.script.run
-        .withSuccessHandler(function (res) {
-          if (res && res.ok === false) {
-            var err = new Error(res.message || 'Yêu cầu thất bại');
-            err.code = res.code || 'API_ERROR';
-            err.response = res;
-            reject(err);
-            return;
-          }
-          resolve(res);
+
+      var apiUrl = getGasApiUrl();
+      if (apiUrl && typeof fetch === 'function') {
+        fetch(apiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ rpc: fnName, args: args }),
+          redirect: 'follow'
         })
-        .withFailureHandler(function (err) {
-          reject(err instanceof Error ? err : new Error(String(err && err.message ? err.message : err || 'Lỗi kết nối máy chủ')));
-        });
-      if (typeof runner[fnName] !== 'function') {
-        reject(new Error('Hàm backend không tồn tại: ' + fnName));
+          .then(function (resp) {
+            return resp.text().then(function (txt) {
+              var parsed;
+              try {
+                parsed = JSON.parse(txt);
+              } catch (parseErr) {
+                throw new Error('Phản hồi máy chủ không hợp lệ (kiểm tra lại quyền Anyone trên Apps Script).');
+              }
+              if (parsed && parsed.ok === false) {
+                var apiErr = new Error(parsed.message || 'Yêu cầu thất bại');
+                apiErr.code = parsed.code || 'API_ERROR';
+                apiErr.response = parsed;
+                throw apiErr;
+              }
+              return parsed;
+            });
+          })
+          .then(resolve)
+          .catch(function (err) {
+            reject(err instanceof Error ? err : new Error(String(err && err.message ? err.message : err || 'Lỗi kết nối máy chủ')));
+          });
         return;
       }
-      runner[fnName].apply(runner, args);
+
+      reject(new Error('Không tìm thấy môi trường Google Apps Script hoặc cấu hình API URL'));
     });
   }
 
@@ -2257,7 +2303,64 @@
     }
   }
 
+  var uiEventsBound = false;
+
+  function normalizeGasExecUrl(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    s = s.replace(/\/macros\/u\/\d+\/s\//, '/macros/s/');
+    if (!/^https?:\/\//i.test(s)) return '';
+    return s;
+  }
+
+  function openApiConfigModal() {
+    var cur = getGasApiUrl();
+    if ($('api-config-url')) {
+      $('api-config-url').value = cur || '';
+    }
+    if ($('api-config-current')) {
+      var hasCustom = false;
+      try {
+        hasCustom = Boolean(typeof window !== 'undefined' && window.localStorage && window.localStorage.getItem('erp_gas_api_url'));
+      } catch (e) {}
+      $('api-config-current').textContent = cur
+        ? ('Đang dùng (' + (hasCustom ? 'Tùy chỉnh trên thiết bị' : 'Mặc định config.js') + '): ' + cur)
+        : 'Đang chạy trực tiếp trên Google Apps Script (/exec).';
+    }
+    openModal('modal-api-config');
+  }
+
+  function resetAppWithApiChange(message) {
+    state.sessionEpoch += 1;
+    clearClientSession();
+    state.products = [];
+    state.suppliers = [];
+    state.lots = [];
+    state.orders = [];
+    state.customers = [];
+    state.users = [];
+    state.lastArchiveResult = null;
+    state.selectedModelKey = '';
+    state.selectedColor = '';
+    state.selectedSize = '';
+    state.invoiceOrder = null;
+    if (state.imageCache && typeof state.imageCache.clear === 'function') {
+      state.imageCache.clear();
+    }
+    if (state.imageLoadingIds && typeof state.imageLoadingIds.clear === 'function') {
+      state.imageLoadingIds.clear();
+    }
+    closeModal('modal-api-config');
+    if ($('app-shell')) $('app-shell').classList.add('hidden');
+    if ($('login-gate')) $('login-gate').classList.add('hidden');
+    if ($('boot-loading')) $('boot-loading').classList.remove('hidden');
+    if (message) showToast(message, 'success');
+    initApp();
+  }
+
   function bindUiEvents() {
+    if (uiEventsBound) return;
+    uiEventsBound = true;
     /* Login Form */
     $('login-form').addEventListener('submit', function (e) {
       e.preventDefault();
@@ -2320,6 +2423,21 @@
 
       if (action === 'open-install-guide') {
         openModal('modal-install-guide');
+        return;
+      }
+
+      if (action === 'open-api-config') {
+        openApiConfigModal();
+        return;
+      }
+
+      if (action === 'reset-api-config') {
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.removeItem('erp_gas_api_url');
+          }
+        } catch (e) {}
+        resetAppWithApiChange('Đã khôi phục link Backend mặc định và reset ứng dụng.');
         return;
       }
 
@@ -3165,6 +3283,27 @@
           $('btn-save-user').disabled = false;
         });
     });
+
+    if ($('api-config-form')) {
+      $('api-config-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        var rawUrl = $('api-config-url') ? $('api-config-url').value : '';
+        var cleanUrl = normalizeGasExecUrl(rawUrl);
+        if (!cleanUrl || cleanUrl.indexOf('/exec') === -1) {
+          showToast('Vui lòng nhập link Web App hợp lệ kết thúc bằng /exec.', 'error');
+          return;
+        }
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem('erp_gas_api_url', cleanUrl);
+          }
+        } catch (err) {
+          showToast('Không thể lưu cấu hình vào trình duyệt.', 'error');
+          return;
+        }
+        resetAppWithApiChange('Đã cập nhật link Backend mới và reset ứng dụng.');
+      });
+    }
   }
 
   function initApp() {

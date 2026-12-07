@@ -38,6 +38,7 @@
         <div class="form-actions" style="flex-direction: column; align-items: stretch;">
           <button id="btn-login-submit" type="submit" class="btn btn-primary">Đăng nhập</button>
           <button type="button" class="btn btn-secondary" data-action="open-install-guide">📲 Hướng dẫn cài đặt lên điện thoại (iOS &amp; Android)</button>
+          <button type="button" class="btn btn-secondary" data-action="open-api-config">⚙️ Cấu hình link Apps Script (/exec)</button>
         </div>
       </form>
     </div>
@@ -53,6 +54,7 @@
           <span id="header-role-badge" class="badge badge-staff">NhanVien</span>
         </div>
         <div class="header-actions">
+          <button id="btn-open-api-config" type="button" class="btn btn-sm btn-secondary" data-action="open-api-config" title="Đổi link Backend Apps Script">⚙️ API</button>
           <button id="btn-open-install" type="button" class="btn btn-sm btn-secondary" data-action="open-install-guide">📲 Cài đặt</button>
           <button id="btn-refresh-all" type="button" class="btn btn-sm btn-secondary" data-action="refresh-all">↻ Làm mới</button>
           <button id="btn-logout" type="button" class="btn btn-sm btn-danger" data-action="logout">Đăng xuất</button>
@@ -645,6 +647,33 @@
         </div>
       </div>
       <div id="invoice-print-area" class="invoice-sheet format-a5"></div>
+    </div>
+  </div>
+
+  <!-- Modal: Backend Apps Script (/exec) URL Config -->
+  <div id="modal-api-config" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="api-config-title">
+    <div class="modal-card" style="max-width: 520px;">
+      <div class="modal-header">
+        <h3 id="api-config-title" class="modal-title">Cấu hình link Backend Apps Script</h3>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="close-modal" data-modal="modal-api-config" aria-label="Đóng">✕</button>
+      </div>
+      <form id="api-config-form">
+        <div class="form-field">
+          <label for="api-config-url">Web App URL (/exec)</label>
+          <input id="api-config-url" type="url" placeholder="https://script.google.com/macros/s/.../exec" required>
+          <div id="api-config-current" style="font-size: 12px; color: var(--text-muted); word-break: break-all; margin-top: 4px;"></div>
+        </div>
+        <div class="alert-box alert-info" style="font-size: 13px;">
+          Sau khi lưu link mới, ứng dụng sẽ tự động xóa phiên cũ và khởi động lại để kết nối tới Google Sheet mới (tự động bỏ <code>/u/0/</code>, <code>/u/2/</code> nếu có).
+        </div>
+        <div class="form-actions" style="justify-content: space-between;">
+          <button type="button" class="btn btn-secondary" data-action="reset-api-config">Khôi phục mặc định</button>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="modal-api-config">Hủy</button>
+            <button id="btn-save-api-config" type="submit" class="btn btn-primary">Lưu &amp; Reset ứng dụng</button>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 
